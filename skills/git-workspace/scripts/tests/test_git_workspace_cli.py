@@ -398,7 +398,9 @@ class WorkspaceTests(unittest.TestCase):
         (root / "NOTES.md").write_text("Cancelled; original acceptance not met.\n")
         self.ok(self.cli("status", "--workspace-name", "task"))
         self.ok(self.cli("status", cwd=root / "worktree"))
-        self.assertIn(str(root / "worktree"), self.cli("list").stdout)
+        listing = self.cli("list").stdout
+        self.assertIn(f"Workspace: task (worktree/task) {self.base[:12]} clean", listing)
+        self.assertNotIn(str(root / "worktree"), listing)
         self.assertEqual(2, self.cli("status").returncode)
 
     def test_list_reports_broken_workspace_without_hiding_others(self):
@@ -406,8 +408,9 @@ class WorkspaceTests(unittest.TestCase):
         self.create()
         (self.repo / ".workspace/broken").mkdir()
         result = self.cli("list")
-        self.ok(result)
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
         self.assertIn("Needs inspection", result.stdout)
+        self.assertIn("Workspace: broken", result.stdout)
         self.assertIn("Workspace: task", result.stdout)
 
     def test_nested_workspace_links_shared_context_and_lists_tree(self):
@@ -419,14 +422,15 @@ class WorkspaceTests(unittest.TestCase):
             (child / "NOTES.md").read_text(),
         )
         listing = self.cli("list").stdout
-        self.assertIn("\n  Workspace: line.a\n", "\n" + listing)
-        self.assertLess(listing.index("Workspace: line\n"), listing.index("  Workspace: line.a"))
-        self.assertIn("Base: worktree/line; no commits yet", listing)
+        parent, nested = [line for line in listing.splitlines() if line.lstrip().startswith("Workspace: ")]
+        self.assertTrue(parent.startswith("Workspace: line ("), parent)
+        self.assertTrue(nested.startswith("  Workspace: line.a ("), nested)
+        self.assertIn("Upstream: worktree/line; ahead 0, behind 0; no commits yet", nested)
         commit = self.commit(child / "worktree")
-        self.assertIn("Base: worktree/line; ahead 1, behind 0", self.cli("status", "--workspace-name", "line.a").stdout)
+        self.assertIn("Upstream: worktree/line; ahead 1, behind 0", self.cli("status", "--workspace-name", "line.a").stdout)
         self.git("merge", "--ff-only", commit, cwd=self.repo / ".workspace/line/worktree")
         self.assertIn(
-            "Base: worktree/line; merged, release when no longer needed",
+            "Upstream: worktree/line; ahead 0, behind 0; merged",
             self.cli("status", "--workspace-name", "line.a").stdout,
         )
 
@@ -434,7 +438,7 @@ class WorkspaceTests(unittest.TestCase):
         # Only a local branch can serve as the base a workspace merges back into.
         root = self.create(base=self.base)
         self.assertNotIn("Shared context", (root / "NOTES.md").read_text())
-        self.assertIn("Base: none recorded", self.cli("status", "--workspace-name", "task").stdout)
+        self.assertIn("Upstream: none configured", self.cli("status", "--workspace-name", "task").stdout)
 
     def test_release_of_merged_branch_leaves_no_branch_config(self):
         # Released workspaces must not accumulate stale branch settings.

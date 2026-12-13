@@ -1,0 +1,106 @@
+"""Read-only list and status regressions through the public launcher."""
+
+import json
+import unittest
+
+import test_task_workspaces as fixtures
+
+
+class ListTests(unittest.TestCase):
+    setUp = fixtures.TaskWorkspaceTests.setUp
+    run_command = fixtures.TaskWorkspaceTests.run_command
+    ok = fixtures.TaskWorkspaceTests.ok
+    git = fixtures.TaskWorkspaceTests.git
+    cli = fixtures.TaskWorkspaceTests.cli
+    head = fixtures.TaskWorkspaceTests.head
+    commit = fixtures.TaskWorkspaceTests.commit
+    init = fixtures.TaskWorkspaceTests.init
+    branch = fixtures.TaskWorkspaceTests.branch
+    create_args = fixtures.TaskWorkspaceTests.create_args
+    create = fixtures.TaskWorkspaceTests.create
+
+    def test_stale_starting_point_reports_real_behind(self):
+        # An untouched branch can still be behind its moving upstream.
+        self.ok(self.init())
+        root = self.create("api")
+        self.commit(self.repos["api"], "advance.txt")
+        (root / "worktree/draft").touch()
+        status = json.loads(self.ok(self.cli("status", "--json", "--repo", "api", "--workspace-name", "smoke")))
+        ws = status["workspace"]
+        expected = {
+            "repo": "api", "name": "smoke", "branch": self.branch("api"),
+            "head": self.bases["api"], "base": self.bases["api"], "upstream": "dev",
+            "ahead": 0, "behind": 1, "dirty": True,
+            "worktree": str(root / "worktree"), "notes": str(root / "NOTES.md"),
+        }
+        self.assertEqual(expected, {key: ws[key] for key in expected})
+        listing = json.loads(self.ok(self.cli("list", "--json", "--repo", "api")))
+        self.assertEqual([ws], listing["workspaces"])
+        self.assertEqual([], listing["errors"])
+        text = self.ok(self.cli("list", "--repo", "api"))
+        self.assertIn("dirty", text)
+        self.assertIn("ahead 0, behind 1", text)
+
+    def test_partial_repo_and_busy_worktree_keep_healthy_results(self):
+        # A missing repository and in-progress operation must not hide a healthy sibling.
+        self.ok(self.init())
+        busy = self.create("api", "busy")
+        self.create("api", "healthy")
+        marker = self.git(busy / "worktree", "rev-parse", "--git-path", "MERGE_HEAD")
+        (busy / "worktree" / marker).write_text(self.bases["api"] + "\n", encoding="utf-8")
+        self.repos["web"].rename(self.root / "moved web")
+        result = self.cli("list", "--json")
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        data = json.loads(result.stdout)
+        self.assertFalse(data["ok"])
+        self.assertEqual(["busy", "healthy"], [ws["name"] for ws in data["workspaces"]])
+        self.assertEqual({("api", "busy"), ("web", None)}, {
+            (error["repo"], error["name"]) for error in data["errors"]
+        })
+        result = self.cli("list")
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn("Needs inspection", result.stdout)
+        self.assertIn("MERGE_HEAD", result.stdout)
+        self.assertIn("Workspace: healthy", result.stdout)
+
+    def test_status_does_not_trust_stale_checkout_registration(self):
+        # A different repository at the registered path must not be reported as clean.
+        self.ok(self.init())
+        tree = self.create("api") / "worktree"
+        tree.rename(self.root / "displaced checkout")
+        tree.mkdir()
+        self.git(tree, "init", "-b", "other")
+        result = self.cli("status", "--json", "--repo", "api", "--workspace-name", "smoke")
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        data = json.loads(result.stdout)
+        self.assertFalse(data["ok"])
+        ws = data["workspace"]
+        self.assertIsNone(ws["dirty"])
+        self.assertEqual(self.bases["api"], ws["head"])
+        self.assertIn("different repository", " ".join(ws["problems"]))
+
+    def test_missing_upstream_does_not_invent_counts(self):
+        # A deleted tracking ref is different from having no upstream configured.
+        self.ok(self.init())
+        repo = self.repos["api"]
+        self.git(repo, "branch", "tracking")
+        self.create("api", base="tracking")
+        self.git(repo, "branch", "-d", "tracking")
+        result = self.cli("list", "--json", "--repo", "api")
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        ws, = json.loads(result.stdout)["workspaces"]
+        self.assertEqual("tracking", ws["upstream"])
+        self.assertIsNone(ws["ahead"])
+        self.assertIsNone(ws["behind"])
+
+    def test_list_batches_repo_and_worktree_evidence(self):
+        # Eight active workspaces should not spawn repeated per-marker or registration probes.
+        self.ok(self.init())
+        for i in range(8):
+            self.create("api", f"item-{i}")
+        trace = self.root / "git.trace"
+        self.env["GIT_TRACE"] = str(trace)
+        result = self.cli("list", "--json", "--repo", "api")
+        self.assertEqual(8, len(json.loads(self.ok(result))["workspaces"]))
+        calls = [line for line in trace.read_text().splitlines() if "built-in: git " in line]
+        self.assertLessEqual(len(calls), 35, "\n".join(calls))

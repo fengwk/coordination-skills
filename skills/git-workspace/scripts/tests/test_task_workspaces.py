@@ -204,17 +204,18 @@ class TaskWorkspaceTests(unittest.TestCase):
         parent_notes = re.escape(str(api / "NOTES.md"))
         self.assertRegex(notes, rf"Shared context:[^\n]*(?:\.\./smoke/NOTES\.md|{parent_notes})")
         listing = self.ok(self.cli("list"))
-        for workspace in (api, web, child):
-            self.assertIn(str(workspace / "worktree"), listing)
+        for alias, name in (("api", "smoke"), ("web", "smoke"), ("api", "child")):
+            self.assertIn(f"({self.branch(alias, name)})", listing)
+        self.assertNotIn(str(self.task), listing)
         api_list = self.ok(self.cli("list", "--repo", "api"))
-        entries = re.findall(r"^([ \t]*)Workspace: (smoke|child)[ \t]*$", api_list, re.M)
+        entries = re.findall(r"^([ \t]*)Workspace: (smoke|child) \(", api_list, re.M)
         self.assertEqual(["smoke", "child"], [name for _, name in entries])
         self.assertGreater(len(entries[1][0]), len(entries[0][0]))
         web_list = self.ok(self.cli("list", "--repo", "web"))
-        self.assertIn(str(web / "worktree"), web_list)
-        self.assertNotIn(str(api / "worktree"), web_list)
-        self.assertNotIn(str(child / "worktree"), web_list)
-        self.assertNotIn(str(web / "worktree"), api_list)
+        self.assertIn(f"({self.branch('web')})", web_list)
+        self.assertNotIn(f"({self.branch('api')})", web_list)
+        self.assertNotIn(f"({self.branch('api', 'child')})", web_list)
+        self.assertNotIn(f"({self.branch('web')})", api_list)
 
     def test_workspace_selection_cannot_be_ambiguous_or_redirected(self):
         # Repeating an init-style option on a single-repository command is not last-wins.
@@ -339,8 +340,13 @@ class TaskWorkspaceTests(unittest.TestCase):
         repo = self.repos["api"]
         other_branch = self.branch("api", task_id="other")
         self.assertEqual(other_branch, self.git(second / "worktree", "branch", "--show-current"))
-        self.assertNotIn(str(second / "worktree"), self.ok(self.cli("list")))
-        self.assertNotIn(str(first / "worktree"), self.ok(self.cli("list", cwd=other)))
+        first_list = self.ok(self.cli("list"))
+        second_list = self.ok(self.cli("list", cwd=other))
+        first_branch = self.branch("api")
+        self.assertIn(f"({first_branch})", first_list)
+        self.assertNotIn(f"({other_branch})", first_list)
+        self.assertIn(f"({other_branch})", second_list)
+        self.assertNotIn(f"({first_branch})", second_list)
         confirm, _ = self.release_plan("api")
         self.refused(self.cli(*confirm, cwd=other))
         self.assertEqual(self.bases["api"], self.head(second / "worktree"))
