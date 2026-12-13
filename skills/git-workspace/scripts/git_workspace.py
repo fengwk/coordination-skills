@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.8"
+# dependencies = []
+# ///
 """Manage isolated Git workspaces without judging task completion."""
 
 from __future__ import annotations
@@ -469,7 +473,6 @@ def create_workspace(plan: CreatePlan, args) -> None:
     ws = plan.ws
     if ws.layout.task_root is None:
         ignore_workspace(ws.repo)
-    ws.root.mkdir(parents=True)
     try:
         git(ws.repo, "worktree", "add", "-b", ws.branch, str(ws.tree), plan.base)
         if plan.upstream:
@@ -478,7 +481,7 @@ def create_workspace(plan: CreatePlan, args) -> None:
         write_records(ws, args, plan.base, plan.shared)
     except (OSError, subprocess.CalledProcessError) as exc:
         raise CliError(
-            f"Creation incomplete; inspect the preserved workspace: {ws.root}\n{error_message(exc)}"
+            f"Creation incomplete; inspect anything left at {ws.root}\n{error_message(exc)}"
         ) from exc
 
 

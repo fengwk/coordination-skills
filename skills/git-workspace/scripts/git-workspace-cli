@@ -1,6 +1,8 @@
 #!/bin/sh
-if ! command -v python3 >/dev/null 2>&1; then
-    printf '%s\n' 'Error: Python 3.8+ is required; install it and ensure python3 is on PATH.' >&2
+# Run the standard-library CLI with uv. --no-config keeps the caller's uv settings and
+# .python-version out; clearing PYTHONPATH and PYTHONHOME keeps caller modules out.
+if ! command -v uv >/dev/null 2>&1; then
+    printf '%s\n' 'Error: uv is required; install it from https://docs.astral.sh/uv/ and ensure uv is on PATH.' >&2
     exit 2
 fi
 
@@ -8,12 +10,5 @@ script_dir=${0%/*}
 if [ "$script_dir" = "$0" ]; then
     script_dir=.
 fi
-exec python3 -I -B -c '
-import sys
-if sys.version_info < (3, 8):
-    sys.stderr.write("Error: Python 3.8+ is required; found %s. Upgrade python3 on PATH.\n" % sys.version.split()[0])
-    sys.exit(2)
-import runpy
-script = sys.argv.pop(1)
-runpy.run_path(script, run_name="__main__")
-' "$script_dir/git_workspace.py" "$@"
+unset PYTHONPATH PYTHONHOME
+exec uv run --quiet --no-config --script "$script_dir/git_workspace.py" "$@"

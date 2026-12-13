@@ -5,7 +5,7 @@ description: Coordinate software changes across coding subagents, worktrees, or 
 
 # Coding coordination
 
-**Maximize useful parallel development.** Actively look for independent outcomes that multiple coding and frontend agents can deliver at once, even within one repository or specialty. Do not default to one worker per feature, repository or role. Keep a change together when splitting would cost more than it saves.
+**Maximize useful parallel development.** Actively look for independent outcomes that multiple coding and frontend agents can deliver at once, even within one repository or specialty. Do not default to one worker per feature, repository or role. Keep a change together when splitting would cost more than it saves. Make a small, tightly coupled edit yourself when briefing a worker would cost more.
 
 The coordinator owns technical decisions, review, integration and the final answer. An assigned implementer stays within its brief; it does not start another coordination tree. Prefer the simplest complete change. Avoid unrelated refactors. Capture repeatable checks in unit or integration tests with a short intent comment; explain any checks that remain manual.
 

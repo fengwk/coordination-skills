@@ -35,6 +35,13 @@ class StartupTests(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
 
+    def link_uv(self):
+        # uv may pick its own managed Python; the linked interpreter keeps the tests offline.
+        uv = shutil.which("uv")
+        self.assertIsNotNone(uv, "uv is required to run the CLI")
+        (self.bin / "uv").symlink_to(uv)
+        (self.bin / "python3").symlink_to(sys.executable)
+
     def invoke(self, *args, cli=CLI):
         return subprocess.run(
             [str(cli), *args],
@@ -45,43 +52,20 @@ class StartupTests(unittest.TestCase):
             check=False,
         )
 
-    def test_launcher_reports_missing_python(self):
-        # No interpreter means the shell entrypoint must report an actionable error itself.
+    def test_launcher_reports_missing_uv(self):
+        # Without uv the shell entrypoint must report an actionable error itself.
         result = self.invoke("list")
         self.assertEqual(2, result.returncode)
         self.assertEqual(
-            "Error: Python 3.8+ is required; install it and ensure python3 is on PATH.\n",
-            result.stderr,
-        )
-        self.assertEqual("", result.stdout)
-        self.assertFalse((self.root / ".workspace").exists())
-
-    def test_launcher_reports_unsupported_python_before_loading_operations(self):
-        # Run the real bootstrap with a simulated older interpreter version.
-        python = self.bin / "python3"
-        python.write_text(
-            f"#!{sys.executable}\n"
-            "import sys\n"
-            "sys.version_info = (3, 7, 17)\n"
-            "sys.version = '3.7.17'\n"
-            "code_index = sys.argv.index('-c') + 1\n"
-            "code = sys.argv[code_index]\n"
-            "sys.argv = ['-c', *sys.argv[code_index + 1:]]\n"
-            "exec(code)\n"
-        )
-        python.chmod(0o755)
-        result = self.invoke("list")
-        self.assertEqual(2, result.returncode)
-        self.assertEqual(
-            "Error: Python 3.8+ is required; found 3.7.17. Upgrade python3 on PATH.\n",
+            "Error: uv is required; install it from https://docs.astral.sh/uv/ and ensure uv is on PATH.\n",
             result.stderr,
         )
         self.assertEqual("", result.stdout)
         self.assertFalse((self.root / ".workspace").exists())
 
     def test_launcher_reports_missing_git_before_repository_access(self):
-        # An available interpreter but absent Git must not produce a raw OS exception.
-        (self.bin / "python3").symlink_to(sys.executable)
+        # An available runtime but absent Git must not produce a raw OS exception.
+        self.link_uv()
         result = self.invoke("list")
         self.assertEqual(2, result.returncode)
         self.assertEqual(
@@ -93,7 +77,7 @@ class StartupTests(unittest.TestCase):
 
     def test_help_works_without_git_from_skill_path_with_spaces(self):
         # Help is available without a repository or Git; launcher paths must stay quoted.
-        (self.bin / "python3").symlink_to(sys.executable)
+        self.link_uv()
         scripts = self.root / "skill with spaces" / "scripts"
         scripts.mkdir(parents=True)
         launcher = scripts / CLI.name
@@ -107,7 +91,7 @@ class StartupTests(unittest.TestCase):
 
     def test_help_uses_public_entrypoint_name(self):
         # Root and subcommand help must name the supported CLI, not its implementation.
-        (self.bin / "python3").symlink_to(sys.executable)
+        self.link_uv()
         for command in ((), ("integrate",), ("release",)):
             with self.subTest(command=command):
                 result = self.invoke(*command, "--help")
@@ -117,26 +101,14 @@ class StartupTests(unittest.TestCase):
                 )
                 self.assertNotIn("git_workspace.py", result.stdout)
 
-    def test_launcher_does_not_import_project_modules(self):
-        # A repository module named like a standard library must not execute in the CLI.
-        (self.bin / "python3").symlink_to(sys.executable)
+    def test_launcher_ignores_caller_python_setup(self):
+        # Caller modules, PYTHONPATH and a Python pin must not change the CLI's runtime.
+        self.link_uv()
         (self.root / "json.py").write_text(
-            "raise RuntimeError('Project-local module must not be imported')\n"
+            "raise RuntimeError('Caller module must not be imported')\n"
         )
-        result = self.invoke("--help")
-        self.assertEqual(0, result.returncode, result.stderr)
-        self.assertTrue(result.stdout.startswith("usage: git-workspace-cli "))
-        self.assertEqual("", result.stderr)
-
-    def test_launcher_ignores_pythonpath_imports(self):
-        # Caller import overrides must not replace the CLI's standard library modules.
-        (self.bin / "python3").symlink_to(sys.executable)
-        overrides = self.root / "import overrides"
-        overrides.mkdir()
-        (overrides / "json.py").write_text(
-            "raise RuntimeError('PYTHONPATH module must not be imported')\n"
-        )
-        with patch.dict(os.environ, PYTHONPATH=str(overrides)):
+        (self.root / ".python-version").write_text("3.1\n")
+        with patch.dict(os.environ, PYTHONPATH=str(self.root), UV_PYTHON_DOWNLOADS="never"):
             result = self.invoke("--help")
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertTrue(result.stdout.startswith("usage: git-workspace-cli "))
@@ -349,6 +321,11 @@ class WorkspaceTests(unittest.TestCase):
         args[2] = "reserved"
         self.assertEqual(2, self.cli(*args).returncode)
         self.assertFalse((root.parent / "reserved").exists())
+        # A ref-namespace conflict must leave nothing that blocks a later retry.
+        self.git("branch", "worktree/nested/child")
+        args[2] = "nested"
+        self.assertEqual(2, self.cli(*args).returncode)
+        self.assertFalse((root.parent / "nested").exists())
 
     def test_create_rejects_tracked_workspace(self):
         # Local excludes must not hide already tracked task state.

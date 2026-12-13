@@ -1,8 +1,8 @@
 # Maintaining git-workspace-cli
 
-`git-workspace-cli` is the entry point. Its `/bin/sh` launcher checks `python3` (3.8 or newer, for `shlex.join`) and invokes `git_workspace.py` in isolated mode. The implementation uses only the Python standard library. The project directory and `PYTHONPATH` must not be able to replace the CLI's imports. `--help` works without a repository or Git. Operations require Git on `PATH` with support for linked worktrees, NUL-delimited porcelain listings and transactional `update-ref`.
+`git-workspace-cli` is the entry point. Its `/bin/sh` launcher requires [uv](https://docs.astral.sh/uv/) and runs `git_workspace.py` with `uv run --quiet --no-config --script`. uv supplies Python 3.8+ (the PEP 723 header) from its own or the system installations and caches the script environment outside the caller's project. `--no-config` keeps the caller's uv settings and `.python-version` out, and the launcher clears `PYTHONPATH`. `--help` works without a repository or Git. Operations require Git 2.36+ (`git worktree list -z`).
 
-Keep the runtime and tests standard-library only. Do not install packages, modify the caller's virtual environment or update project lockfiles. If a future feature genuinely needs a third-party Python library, isolate that optional script with PEP 723 dependencies and `uv run --no-project --script`; keep the core CLI usable without uv.
+Keep the runtime and tests standard-library only. Never install packages into the caller's environment or update project lockfiles. If a feature genuinely needs a third-party library, declare it in the PEP 723 header; uv installs it into the script's own cached environment.
 
 ## Automation contract
 
@@ -23,6 +23,6 @@ skills/git-workspace/scripts/git-workspace-cli --help
 python3 -B -m unittest discover -s skills/git-workspace/scripts/tests -v
 ```
 
-The tests use disposable local repositories. They exercise the shell launcher, repository and external layouts, the upstream tree, stale candidates, worktree ownership, locking, ignored files, confirmation, recovery and archive failure paths. No remote, model, account or agent runtime is required.
+To check the minimum version, run the suite with a Python 3.8 interpreter and set `UV_PYTHON` to its path. The tests use disposable local repositories. They exercise the shell launcher, repository and external layouts, the upstream tree, stale candidates, worktree ownership, locking, ignored files, confirmation, recovery and archive failure paths. No remote, model, account or agent runtime is required.
 
 When editing the CLI, keep layout selection separate from Git operations. Both layouts must enforce the same checks before modifying a target or removing a workspace. Run the installed copy too: the launcher needs to remain executable with its implementation next to it, including under paths containing spaces.

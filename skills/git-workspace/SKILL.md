@@ -7,7 +7,7 @@ description: Manage Git worktrees and handoffs in a repository or feature direct
 
 One workspace is one branch, one linked checkout (`worktree/`) and a sibling `NOTES.md`. Give it one writer at a time. Isolate builds, ports and test data too. A small edit with no isolation or handoff requirement needs no workspace.
 
-`ws` below means the absolute path to this skill's `scripts/git-workspace-cli`, not a global command. Run it from the indicated directory. It uses a POSIX shell, Python 3.8+ standard library and Git. It does not run tests, judge acceptance or push.
+`ws` below means the absolute path to this skill's `scripts/git-workspace-cli`, not a global command. Run it from the indicated directory. It needs a POSIX shell, uv and Git 2.36+; uv supplies Python. It does not run tests, judge acceptance or push.
 
 Use plain text for compact answers. Append `--json` to a command for automation. Exit `0` means the operation succeeded, `1` means incomplete results or diff findings (inspect the output), `2` means an error. Never infer completion from a Git status or retry a partial write blindly.
 
@@ -41,16 +41,18 @@ ws status --repo api --workspace-name query
 
 ## Prepare ready slices
 
-For several independent slices in **one repository**, use `ws create --repo api --batch ready.json` or pipe the array to `--batch -`. Omit `--repo api` in repository mode. Each base must already exist; do not include a parent and a child based on that new parent in the same request.
+For several independent slices in **one repository**, pipe a JSON array to `--batch -`. Omit `--repo api` in repository mode. Each base must already exist; do not include a parent and a child based on that new parent in the same request.
 
-```json
+```sh
+ws create --repo api --batch - <<'EOF'
 [
   {"name":"filters","base_ref":"worktree/orders/api/int","goal":"Validate filters","acceptance":["Invalid dates fail"]},
   {"name":"csv","base_ref":"worktree/orders/api/int","goal":"Escape CSV cells","acceptance":["Quotes round-trip"],"boundary":["CSV encoder only"]}
 ]
+EOF
 ```
 
-The CLI preflights the entire input and pins the bases before creating any workspace. A runtime failure stops the batch without rolling back earlier items. Inspect the failed item, including any partial files, and do not recreate successful ones. `boundary` and `context` are optional arrays of strings.
+The CLI preflights the entire input and pins the bases before creating any workspace. A runtime failure stops the batch without rolling back earlier items. Inspect the failed item, including any partial files, and do not recreate successful ones. `boundary` and `context` are optional arrays of strings. `--batch FILE` also works; keep the file outside the checkout so it stays clean.
 
 ## Hand off and resume
 
