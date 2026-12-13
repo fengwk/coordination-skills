@@ -271,26 +271,24 @@ def branch_worktree(root: Path, branch: str) -> Path | None:
     return paths[0] if paths else None
 
 
+OPERATION_MARKERS = (
+    "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
+    "rebase-apply", "sequencer", "BISECT_START", "index.lock",
+)
+
+
 def require_idle(tree: Path) -> None:
-    for name in (
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "rebase-merge",
-        "rebase-apply",
-        "sequencer",
-        "BISECT_START",
-        "index.lock",
-    ):
+    for name in OPERATION_MARKERS:
         path = Path(git(tree, "rev-parse", "--git-path", name).stdout.strip())
         if (tree / path).exists():
             raise CliError(f"Git operation in progress ({name}): {tree}")
 
 
-def dirty(tree: Path) -> bool:
+def dirty(tree: Path, *, read_only: bool = False) -> bool:
     return bool(
         git(
             tree,
+            *(["--no-optional-locks"] if read_only else []),
             "status",
             "--porcelain=v1",
             "-z",
@@ -383,25 +381,27 @@ def local_branch_name(root: Path, ref: str) -> str | None:
     return name if probe.returncode == 0 else None
 
 
-def base_relation(ws: Workspace) -> str:
-    """Describe the branch against the base it was created from; Git holds both."""
-    upstream = git(
-        ws.repo, "rev-parse", "--abbrev-ref", f"{ws.branch}@{{upstream}}", check=False
-    ).stdout.strip()
-    if not upstream:
-        return "Base: none recorded"
-    head = local_branch(ws.repo, ws.branch)
-    base = git(
-        ws.repo, "config", "--get", f"branch.{ws.branch}.workspaceBase", check=False
-    ).stdout.strip()
-    behind, ahead = git(
-        ws.repo, "rev-list", "--left-right", "--count", f"{upstream}...{ws.branch}"
+def base_relation(root: Path, head: str, upstream_head: str) -> tuple[int, int]:
+    # Compare the captured commits, not a short ref name or the recorded starting point.
+    ahead, behind = git(
+        root, "rev-list", "--left-right", "--count", f"{head}...{upstream_head}"
     ).stdout.split()
-    if head == base:
-        return f"Base: {upstream}; no commits yet"
-    if ahead == "0" and base:
-        return f"Base: {upstream}; merged, release when no longer needed"
-    return f"Base: {upstream}; ahead {ahead}, behind {behind}"
+    return int(ahead), int(behind)
+
+
+def relation_text(item: dict) -> str:
+    upstream = item["upstream"]
+    if not upstream:
+        return "Upstream: unresolved" if item["upstream_configured"] else "Upstream: none configured"
+    ahead, behind = item["ahead"], item["behind"]
+    if ahead is None:
+        return f"Upstream: {upstream}; comparison unavailable"
+    text = f"Upstream: {upstream}; ahead {ahead}, behind {behind}"
+    if item["head"] == item["base"]:
+        return text + "; no commits yet"
+    if ahead == 0 and item["base"]:
+        return text + "; merged"
+    return text
 
 
 @dataclass(frozen=True)
@@ -566,76 +566,282 @@ def cmd_batch(location: Location, args) -> int:
                 created=created, failed=failed, not_attempted=not_attempted)
 
 
-def show_status(ws: Workspace, indent: str = "") -> None:
-    head = inspect(ws)
-    lines = [
-        f"Workspace: {ws.name}",
-        f"Branch: {ws.branch}",
-        f"HEAD: {head}",
-        base_relation(ws),
-    ]
-    if ws.tree.exists():
-        lines += ["Workspace workdir", f"  {ws.tree}"]
-        lines.append(f"Git status: {'dirty' if dirty(ws.tree) else 'clean'}")
-    else:
-        lines.append("Worktree: removed; records can still be released.")
-    lines.append(f"Records: {ws.root}")
-    print("\n".join(indent + line for line in lines))
+READ_ERRORS = (CliError, OSError, subprocess.CalledProcessError)
 
 
-def cmd_status(location: Location, args) -> None:
-    show_status(workspace(location, args.workspace_name))
+def read_error(exc: Exception) -> str:
+    if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+        return exc.stderr.strip()
+    return str(exc)
 
 
-def cmd_list(location: Location, args) -> None:
-    root = location.repo
-    directory = location.directory
-    location.check_layout()
-    items = sorted(directory.iterdir()) if directory.exists() else []
-    items = [item for item in items if not item.name.startswith(".") and item.is_dir()]
-    if not items:
-        print("No active workspaces found.")
-        print(
-            "Create: git-workspace-cli create "
-            + (f"--repo {location.alias} " if location.alias else "")
-            + "--workspace-name <name> --base-ref <ref> "
-            '--goal "<goal>" --acceptance "<acceptance>"'
-        )
-    names = [item.name for item in items]
-    parents = {}
-    prefix = location.branch_prefix
-    for name in names:
-        upstream = git(
-            root,
-            "rev-parse",
-            "--abbrev-ref",
-            f"{prefix}{name}@{{upstream}}",
+def checkout_paths(tree: Path) -> list[str]:
+    queries = [("--show-toplevel",), ("--git-common-dir",)]
+    queries += [("--git-path", marker) for marker in OPERATION_MARKERS]
+    result = git(tree, "rev-parse", *(arg for query in queries for arg in query))
+    paths = result.stdout[:-1].split("\n")
+    if len(paths) != len(queries):
+        # rev-parse has no NUL framing for paths; fall back for literal newlines.
+        paths = [git(tree, "rev-parse", *query).stdout[:-1] for query in queries]
+    return paths
+
+
+class WorkspaceReads:
+    """A per-command observation, never used as authorization for writes."""
+
+    def __init__(self, location: Location):
+        self.location = location
+        self.by_path = {}
+        self.by_branch = {}
+        for entry in worktrees(location.repo):
+            path = Path(entry["worktree"])
+            self.by_path[path] = entry
+            if "branch" in entry:
+                self.by_branch.setdefault(entry["branch"], []).append(path)
+
+    def names(self) -> set[str]:
+        directory = self.location.directory
+        result = set()
+        if directory.exists():
+            result.update(
+                path.name for path in directory.iterdir()
+                if not path.name.startswith(".") and (path.is_symlink() or path.is_dir())
+            )
+        # Include registered checkouts whose records have disappeared. Do not include
+        # every matching ref: release can intentionally retain a branch without records.
+        for path in self.by_path:
+            if path.name == "worktree" and path.parent.parent == directory:
+                result.add(path.parent.name)
+        return result
+
+    def load_metadata(self, names) -> None:
+        root = self.location.repo
+        self.common = common_dir(root)
+        self.refs = {}
+        refs = git(root, "for-each-ref", "--format=%(refname)%00%(objectname)%00%(upstream)")
+        for line in refs.stdout.split("\n"):
+            if line:
+                ref, oid, upstream = line.split("\0")
+                self.refs[ref] = (oid, upstream)
+        keys = {f"refs/heads/{self.location.branch_prefix}{name}" for name in names}
+        oids = sorted({self.refs[key][0] for key in keys & self.refs.keys()})
+        self.commits = set()
+        if oids:
+            result = git(
+                root, "cat-file", "--batch-check=%(objectname) %(objecttype)",
+                input="\n".join(oids) + "\n",
+            )
+            self.commits = {oid for oid, _, kind in (line.partition(" ") for line in result.stdout.splitlines())
+                            if kind == "commit"}
+        config = git(
+            root, "config", "--null", "--get-regexp", r"^branch\..*\.(workspacebase|merge)$",
             check=False,
-        ).stdout.strip()
-        parent = (
-            upstream[len(prefix) :] if upstream.startswith(prefix) else None
         )
-        parents[name] = parent if parent in names and parent != name else None
+        if config.returncode != 1 or config.stderr:
+            config.check_returncode()
+        self.config = dict(entry.partition("\n")[::2] for entry in config.stdout.split("\0") if entry)
 
-    def show(name: str, depth: int, seen: set) -> None:
-        indent = "  " * depth
+    def describe(self, name: str) -> dict:
+        loc = self.location
+        branch = loc.branch_prefix + name
+        ref = f"refs/heads/{branch}"
+        oid, upstream_ref = self.refs.get(ref, (None, ""))
+        head = oid if oid in self.commits else None
+        base = self.config.get(f"branch.{branch}.workspacebase")
+        upstream = re.sub(r"^refs/(?:heads|remotes)/", "", upstream_ref) or None
+        problems = []
+        if not head:
+            problems.append(f"Workspace branch is missing or does not reference a commit: {branch}")
+        if base is not None and not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", base):
+            problems.append("Recorded initial base is not a full commit ID")
+            base = None
+        base = base.lower() if base else None
+        item = dict(
+            repo=loc.alias, name=name, branch=branch, head=head, base=base, upstream=upstream,
+            upstream_ref=upstream_ref or None,
+            upstream_configured=bool(upstream_ref or f"branch.{branch}.merge" in self.config),
+            ahead=None, behind=None, dirty=None, worktree=None, notes=None,
+            worktree_state="unknown", problems=problems,
+        )
+        if upstream_ref and upstream_ref not in self.refs:
+            problems.append(f"Upstream ref is missing: {upstream_ref}")
+        elif upstream_ref and head:
+            try:
+                item["ahead"], item["behind"] = base_relation(loc.repo, head, self.refs[upstream_ref][0])
+            except READ_ERRORS as exc:
+                problems.append(read_error(exc))
+        elif item["upstream_configured"] and not upstream_ref:
+            problems.append("Configured upstream could not be resolved")
         try:
-            show_status(Workspace(location, name), indent)
-        except (CliError, subprocess.CalledProcessError) as exc:
-            print(f"{indent}Workspace: {name}\n{indent}Needs inspection: {exc}")
-        print()
-        seen.add(name)
-        for child in names:
-            if parents[child] == name and child not in seen:
-                show(child, depth + 1, seen)
+            ws = Workspace(loc, name)
+            if not ws.root.is_dir():
+                raise CliError(f"Workspace root is missing: {ws.root}")
+        except READ_ERRORS as exc:
+            problems.append(read_error(exc))
+            return item
+        notes = ws.root / "NOTES.md"
+        try:
+            plain_file(notes)
+            item["notes"] = str(notes)
+        except FileNotFoundError:
+            problems.append(f"Workspace notes are missing: {notes}")
+        except READ_ERRORS as exc:
+            problems.append(read_error(exc))
+        try:
+            self.checkout(ws, ref, item)
+        except READ_ERRORS as exc:
+            problems.append(read_error(exc))
+        return item
 
-    seen: set = set()
+    def checkout(self, ws: Workspace, ref: str, item: dict) -> None:
+        registered = self.by_branch.get(ref, [])
+        if len(registered) > 1:
+            raise CliError(f"Branch is checked out in multiple worktrees: {ws.branch}")
+        if registered and registered[0].resolve() != ws.tree:
+            raise CliError(f"{ws.branch} is checked out at {registered[0]}")
+        entry = self.by_path.get(ws.tree)
+        if not ws.tree.exists():
+            if entry or registered or ws.layout.task_root is not None:
+                item["worktree_state"] = "missing"
+                raise CliError(f"Worktree is missing; inspect its Git registration: {ws.tree}")
+            item["worktree_state"] = "removed"
+            return
+        if not entry:
+            raise CliError(f"Not a registered Git worktree: {ws.tree}")
+        top, common, *paths = checkout_paths(ws.tree)
+        if Path(top).resolve() != ws.tree or (ws.tree / common).resolve() != self.common:
+            raise CliError(f"Worktree belongs to a different repository: {ws.tree}")
+        for marker, path in zip(OPERATION_MARKERS, paths):
+            if (ws.tree / path).exists():
+                item["problems"].append(f"Git operation in progress ({marker}): {ws.tree}")
+        if entry.get("branch") != ref:
+            raise CliError(f"worktree branch must be '{ws.branch}'.")
+        if item["head"] is not None and entry.get("HEAD") != item["head"]:
+            raise CliError(f"Worktree HEAD changed during inspection: {ws.tree}")
+        item.update(worktree=str(ws.tree), worktree_state="present")
+        item["dirty"] = dirty(ws.tree, read_only=True)
+
+
+def checkout_text(item: dict) -> str:
+    if item["dirty"] is not None:
+        return "dirty" if item["dirty"] else "clean"
+    return "unknown" if item["worktree_state"] == "present" else item["worktree_state"]
+
+
+def show_status(item: dict) -> str:
+    lines = [
+        f"Workspace: {item['name']}",
+        f"Repository: {item['repo'] or '(current repository)'}",
+        f"Branch: {item['branch']}",
+        f"HEAD: {item['head'] or 'unknown'}",
+        f"Initial base: {item['base'] or 'none recorded'}",
+        relation_text(item),
+    ]
+    if item["worktree"] is not None:
+        lines += ["Workspace workdir", f"  {item['worktree']}", f"Git status: {checkout_text(item)}"]
+    elif item["worktree_state"] == "removed":
+        lines.append("Worktree: removed; records can still be released.")
+    else:
+        lines.append(f"Worktree: {item['worktree_state']}")
+    lines.append(f"Notes: {item['notes'] or 'unavailable'}")
+    lines.extend(f"Needs inspection: {problem}" for problem in item["problems"])
+    return "\n".join(lines)
+
+
+def cmd_status(location: Location, args) -> int:
+    name = args.workspace_name
+    if name is None:
+        try:
+            name = Path.cwd().relative_to(location.directory).parts[0]
+        except (ValueError, IndexError) as exc:
+            raise CliError("--workspace-name is required outside a workspace.") from exc
+    validate_name(name)
+    root = location.directory / name
+    try:
+        location.check_layout()
+        reads = WorkspaceReads(location)
+        if not os.path.lexists(root) and root / "worktree" not in reads.by_path:
+            raise CliError(f"Workspace root is missing: {root}")
+        reads.load_metadata([name])
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise CliError(read_error(exc)) from exc
+    item = reads.describe(name)
+    return emit(args, show_status(item), code=int(bool(item["problems"])), workspace=item)
+
+
+def list_repository(location: Location) -> tuple[list[str], list[dict], list[dict]]:
+    location.check_layout()
+    reads = WorkspaceReads(location)
+    names = sorted(reads.names())
+    lines = [f"Repository: {location.alias}"] if location.alias else []
+    if not names:
+        lines.append("No active workspaces found.")
+        return lines, [], []
+    reads.load_metadata(names)
+    by_ref = {}
     for name in names:
-        if parents[name] is None:
-            show(name, 0, seen)
-    for name in names:
-        if name not in seen:
-            show(name, 0, seen)
+        item = reads.describe(name)
+        by_ref[f"refs/heads/{item['branch']}"] = item
+    children = {}
+    for ref, item in by_ref.items():
+        parent = item["upstream_ref"]
+        children.setdefault(parent if parent in by_ref and parent != ref else None, []).append(ref)
+    workspaces, errors = [], []
+    seen = set()
+    # Start at roots, then cover cycles without recursion or repeated entries.
+    for start in children.get(None, []) + list(by_ref):
+        pending = [(start, 0)]
+        while pending:
+            ref, depth = pending.pop()
+            if ref in seen:
+                continue
+            seen.add(ref)
+            item = by_ref[ref]
+            name = item["name"]
+            label = name if name.isprintable() else repr(name)
+            branch = item["branch"]
+            branch = branch if branch.isprintable() else repr(branch)
+            line = (
+                f"{'  ' * depth}Workspace: {label} ({branch}) "
+                f"{(item['head'] or 'unknown')[:12]} {checkout_text(item)} | {relation_text(item)}"
+            )
+            if item["problems"]:
+                root = str(location.directory / name)
+                summary = "; ".join(
+                    " ".join(problem.replace(root, label).splitlines()) for problem in item["problems"]
+                )
+                line += f" | Needs inspection: {summary}"
+                errors.append(dict(repo=location.alias, name=name, message="; ".join(item["problems"])))
+            lines.append(line)
+            workspaces.append(item)
+            pending.extend((child, depth + 1) for child in reversed(children.get(ref, [])))
+    lines.append("See status for details.")
+    return lines, workspaces, errors
+
+
+def cmd_list(location: Location, args) -> int:
+    try:
+        lines, workspaces, errors = list_repository(location)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise CliError(read_error(exc)) from exc
+    return emit(args, "\n".join(lines), code=int(bool(errors)), workspaces=workspaces, errors=errors)
+
+
+def list_all(cwd: Path, task_id: str, repos: dict, args) -> int:
+    lines, workspaces, errors = [], [], []
+    for alias in sorted(repos):
+        try:
+            location = task_location(cwd, task_id, repos, alias)
+            repo_lines, repo_items, repo_errors = list_repository(location)
+        except READ_ERRORS as exc:
+            detail = read_error(exc)
+            lines.extend([f"Repository: {alias}", f"Needs inspection: {detail}"])
+            errors.append(dict(repo=alias, name=None, message=detail))
+        else:
+            lines.extend(repo_lines)
+            workspaces.extend(repo_items)
+            errors.extend(repo_errors)
+    return emit(args, "\n".join(lines), code=int(bool(errors)), workspaces=workspaces, errors=errors)
 
 
 def replay_command(ws: Workspace, args, *options: str) -> list[str]:
