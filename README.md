@@ -26,27 +26,18 @@ The default install is project-local. Add `-g` to use the skills across projects
 | [An existing Git repository](#repository-mode) | A fix, feature or refactor within a project | Integration workspace's `NOTES.md` |
 | [A separate non-Git directory](#feature-directory-mode) | Keeping one feature's documents, branches and archives together across one or more repos | `TASK.md` at the feature root |
 
-Paste one of the prompts below, replacing the example paths, branches and acceptance criteria. **Both allow local commits and internal merges on task branches. Neither authorizes updating the target branches.**
+If you already agreed on the plan, just say **“Use coding-coordination to implement the plan. Stop at review.”** The skill looks for useful parallel work even within a single repo, keeps shared edits with one owner and starts newly unblocked work as capacity opens. No need to repeat these rules.
+
+For a fresh session, adapt one of these prompts. Both allow local commits and internal merges on task branches, not updates to the target branches.
 
 ### Repository mode
 
 Start your agent in the project. Small fixes can stay in place. For parallel changes, each slice gets an isolated `.workspace/<name>/` under the primary checkout.
 
 ```text
-Use coding-coordination to implement date filtering for order queries and CSV export.
-Start from dev in this repository. Include both dates and return the same orders
-in the query and the export.
-
-Check project rules and existing edits. Use git-workspace where isolation is needed.
-Dispatch all ready, independent slices in parallel within the host's capacity.
-Avoid conflicting writes and duplicate work. Review each diff, new file and test
-result yourself. Fix and recheck gaps. Merge accepted work into the integration
-branch, start newly unblocked work at once, then test the combined result.
-
-Keep it simple and focused. Turn repeatable checks into unit or integration tests
-with a brief comment explaining their intent. Commit only on dedicated task branches.
-Return the candidate commit or local diff, checks and risks. Do not update dev,
-push or publish.
+Use coding-coordination in this repo, from dev. Add date filters to the orders
+query and CSV export. Include both dates and verify both return the same orders.
+Local commits and merges on task branches only. Stop at review; do not push.
 ```
 
 ### Feature directory mode
@@ -54,20 +45,11 @@ push or publish.
 Create an ordinary directory outside your repositories, such as `~/work/orders/`, and start your agent there. **Do not run `git init`.** Supply paths to existing primary local checkouts, not remotes or linked worktrees.
 
 ```text
-Use coding-coordination to implement order filtering from this non-Git feature root.
+Use coding-coordination here for order filtering. This is a non-Git feature root.
 Backend api: /src/orders-api from dev. Frontend web: /src/orders-web from main.
-Include both dates. The UI and CSV must return the same set of order IDs.
-
-Read TASK.md if present. Check each repository's rules, workspaces and local edits.
-Use git-workspace to register the repos and isolate writes. Keep decisions,
-dependencies, progress and joint test results in TASK.md.
-Agree on the API contract, then dispatch all ready work in parallel. Review actual
-code and tests as each slice arrives. Resolve gaps and recheck. Merge within each
-repo in stages and start newly unblocked slices without waiting for other work.
-
-Keep changes simple and focused. Automate repeatable checks and comment on intent.
-Commit only on dedicated task branches. Test the exact pair of candidate commits
-and report their IDs, results and gaps. Do not update dev or main, push or publish.
+Include both dates. Verify that the UI and CSV return the same set of order IDs.
+Local commits and merges on task branches only. Bring both candidates back for
+review; do not update dev or main or push.
 ```
 
 The coordinator maintains `TASK.md`. The CLI manages repository mappings, worktrees and archives. You don't need to create this structure by hand:

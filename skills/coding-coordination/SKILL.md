@@ -5,7 +5,9 @@ description: Coordinate software changes across coding subagents, worktrees, or 
 
 # Coding coordination
 
-The coordinator owns technical decisions, review, integration and the final answer. Give each implementer one observable outcome, including the wiring, callers, tests and documentation it needs. A small, tightly coupled edit often costs less to do directly. An assigned implementer stays within its brief; it does not start another coordination tree.
+**Maximize useful parallel development.** Actively look for independent outcomes that multiple coding and frontend agents can deliver at once, even within one repository or specialty. Do not default to one worker per feature, repository or role. Keep a change together when splitting would cost more than it saves.
+
+The coordinator owns technical decisions, review, integration and the final answer. An assigned implementer stays within its brief; it does not start another coordination tree. Prefer the simplest complete change. Avoid unrelated refactors. Capture repeatable checks in unit or integration tests with a short intent comment; explain any checks that remain manual.
 
 ## Choose the working boundary
 
@@ -21,7 +23,7 @@ Check the rules, permissions and current state of each affected repository and s
 
 ## Split by dependencies, integrate by ownership
 
-1. Define independently testable slices with disjoint writes and isolated build directories, ports and test data. Keep implementation and its regression tests together. Decide public behavior, compatibility and shared interfaces before delegating decisions that would conflict.
+1. Split by independently testable outcomes. Keep each implementation with its callers, wiring, tests and docs. Give shared files one owner, isolate builds, ports and test data, and separate any conflicting edits so unrelated work can still run in parallel.
 2. Record a dependency only when a slice needs a specific artifact, decision or exclusive resource. Pin a shared contract once; if it changes code, land it on the appropriate integration branch before dependent work. A client that needs only the contract need not wait for the server implementation.
 3. Use a branch tree for integration, not as a scheduling barrier. Give a group its own integration branch when it must be verified together before entering its parent. Branch its leaves from that group. One independent writer in a repository can hand over a single candidate directly. Each repository has its own candidate; there is no cross-repository Git merge.
 4. Keep the dependency graph acyclic. If two slices require each other's implementation, extract the shared change or combine them. Start code-dependent work from the reviewed, integrated prerequisite. If stacking is necessary, pin the exact dependency commit and re-review and re-test after it changes.
@@ -30,7 +32,7 @@ Check the rules, permissions and current state of each affected repository and s
 
 Use the host's actual delegation capabilities, not particular tool names, roles, IDs or working-directory defaults. Select workers by available tools, permissions and relevant context. A read-only worker can investigate but cannot own a write or a required test run it cannot perform.
 
-- Dispatch **all ready, independent slices** directly, up to the host's capacity. Use batch creation for ready siblings in the same repository with existing baselines. Never create a batch barrier: fill free slots as soon as prerequisites clear.
+- Dispatch **all ready, independent slices** together up to the host's limit. If capacity is tight, prioritize work that unlocks the longest dependency chain. Fill each free slot immediately when ready work exists. Batch workspace creation for ready siblings with existing bases in one repository; never wait to form a batch.
 - Give each worker the goal, acceptance, baseline, write scope, constraints, relevant paths and symbols, known pitfalls, checks and expected evidence. If an accessible `NOTES.md` covers these, send its location and only the missing information. Explicitly scope any local commit permission to the assigned branch; never imply merge or push rights. Give the worker its code and record locations, and access to both if it must update both.
 - If files are not shared, send a self-contained brief and the required inputs. Require a retrievable patch or commit against a named baseline plus test evidence. A path or commit ID in an inaccessible sandbox is not a delivery. If changes cannot be transferred, keep that worker read-only.
 - Process each result as soon as the host exposes it. Review it, integrate accepted work and dispatch newly unlocked slices without waiting for unrelated ones. While work runs, advance only independent work; do not preemptively repeat the assignment.
