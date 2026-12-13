@@ -2,12 +2,13 @@
 
 import json
 import os
-from pathlib import Path
 import re
 import shlex
 import subprocess
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 
 CLI = Path(__file__).resolve().parents[1] / "git-workspace-cli"
@@ -56,7 +57,8 @@ class TaskWorkspaceTests(unittest.TestCase):
         return result.stdout
 
     def refused(self, result):
-        self.assertNotEqual(0, result.returncode, f"{result.args!r}\n{result.stdout}{result.stderr}")
+        self.assertEqual(2, result.returncode, f"{result.args!r}\n{result.stdout}{result.stderr}")
+        self.assertNotIn("Traceback", result.stderr)
 
     def git(self, cwd, *args):
         return self.ok(self.run_command(cwd, "git", *args)).strip()
@@ -133,6 +135,47 @@ class TaskWorkspaceTests(unittest.TestCase):
         self.refused(self.init(first, task_id="different"))
         self.assertEqual(metadata, json.loads(config.read_text(encoding="utf-8")))
         self.assertFalse((self.task / ".git").exists())
+
+    def test_concurrent_registration_preserves_both_repositories(self):
+        # Two simultaneous startup calls must not lose an accepted registration.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = [pool.submit(self.init, f"{a}={p}") for a, p in self.repos.items()]
+            for call in calls:
+                self.ok(call.result())
+        for alias in self.repos:
+            self.ok(self.cli("list", "--repo", alias))
+
+    def test_registration_rejects_unsafe_locations_and_partial_input(self):
+        # A typo in one mapping must not silently authorize the others.
+        api = self.repos["api"]
+        self.refused(self.init(cwd=api))
+        self.assertFalse((api / ".git-workspace.json").exists())
+        self.refused(self.init(f"api={api}", "missing=../nonexistent"))
+        self.refused(self.init(f"../outside={api}"))
+        self.refused(self.init(task_id="../outside"))
+        self.assertFalse((self.task / ".git-workspace.json").exists())
+        self.assertFalse((self.root / "outside").exists())
+
+    def test_tracked_mapping_cannot_redirect_an_ordinary_checkout(self):
+        # A repository file must not silently switch a writer to a different repository.
+        api, web = self.repos["api"], self.repos["web"]
+        fake = json.dumps({"id": TASK_ID, "repos": {"web": str(web)}})
+        self.commit(api, ".git-workspace.json", fake)
+        self.refused(self.cli(*self.create_args("wrong"), "--repo", "web", cwd=api))
+        self.assertFalse((api / "work").exists())
+        self.assertEqual("", self.git(web, "branch", "--list", "worktree/*"))
+
+    def test_archive_parent_cannot_be_redirected_after_confirmation(self):
+        # Even if work/ is intact, the archive must not escape the chosen feature root.
+        self.ok(self.init())
+        ws = self.create("api")
+        confirm, _ = self.release_plan("api")
+        outside = self.root / "not an archive"
+        outside.mkdir()
+        (self.task / "archives").symlink_to(outside, target_is_directory=True)
+        self.refused(self.cli(*confirm))
+        self.assertTrue((ws / "worktree").is_dir())
+        self.assertEqual([], list(outside.iterdir()))
 
     def test_aggregate_list_and_local_workspace_tree(self):
         # Same-name workspaces stay distinct and only the actual child inherits context.
