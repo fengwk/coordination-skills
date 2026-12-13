@@ -1,0 +1,19 @@
+#!/bin/sh
+if ! command -v python3 >/dev/null 2>&1; then
+    printf '%s\n' 'Error: Python 3.8+ is required; install it and ensure python3 is on PATH.' >&2
+    exit 2
+fi
+
+script_dir=${0%/*}
+if [ "$script_dir" = "$0" ]; then
+    script_dir=.
+fi
+exec python3 -I -B -c '
+import sys
+if sys.version_info < (3, 8):
+    sys.stderr.write("Error: Python 3.8+ is required; found %s. Upgrade python3 on PATH.\n" % sys.version.split()[0])
+    sys.exit(2)
+import runpy
+script = sys.argv.pop(1)
+runpy.run_path(script, run_name="__main__")
+' "$script_dir/git_workspace.py" "$@"
