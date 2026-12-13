@@ -15,7 +15,7 @@ npx skills add fengwk/coordination-skills
 ```
 
 - [coding-coordination](skills/coding-coordination/SKILL.md) 指导主 Agent 拆分依赖、派发、[审查代码](skills/coding-coordination/references/review-checklist.md)和联调。
-- [git-workspace](skills/git-workspace/SKILL.md) 提供管理 Git 工作树的本地命令。需要 POSIX shell、Python 3.8+ 和 Git，见[运行要求](skills/git-workspace/scripts/README.md)。
+- [git-workspace](skills/git-workspace/SKILL.md) 批量准备工作树、收集审查证据、预检本地合入。CLI 使用 POSIX shell、Python 3.8+ 和 Git，不依赖第三方 Python 包，不安装系统软件或修改项目虚拟环境。见 [CLI 用法与 JSON 输出](skills/git-workspace/scripts/README.md)。
 
 默认只安装到当前项目。经常切换需求目录时，可加 `-g` 全局安装。已有同名技能时先核对来源，安装可能覆盖它。其他宿主可直接加载对应的 `SKILL.md`，并保留配套文件。
 

@@ -2,6 +2,19 @@
 
 `git-workspace-cli` is the entry point. Its `/bin/sh` launcher checks `python3` (3.8 or newer, for `shlex.join`) and invokes `git_workspace.py` in isolated mode. The implementation uses only the Python standard library. The project directory and `PYTHONPATH` must not be able to replace the CLI's imports. `--help` works without a repository or Git. Operations require Git on `PATH` with support for linked worktrees, NUL-delimited porcelain listings and transactional `update-ref`.
 
+Keep the runtime and tests standard-library only. Do not install packages, modify the caller's virtual environment or update project lockfiles. If a future feature genuinely needs a third-party Python library, isolate that optional script with PEP 723 dependencies and `uv run --no-project --script`; keep the core CLI usable without uv.
+
+## Automation contract
+
+Append `--json` after a subcommand. Each invocation emits a single object on stdout with `command` and `ok`. Use the exit status: `0` success, `1` usable results with omissions or check findings, `2` invalid input or failure (`error`). The shell bootstrap and `--help` are plain text. A failure is not proof that a write was rolled back.
+
+- `list`: consume `workspaces` and `errors` together. Use `status` for one `workspace`.
+- `create --batch FILE`: pass one UTF-8 JSON array per repository (`-` for stdin). Each item contains `name`, `base_ref`, `goal`, `acceptance` and optional `boundary`, `context`. The last three are arrays of strings. All items are checked before the first workspace is created. The batch is not a transaction.
+- `review`: inspect all change groups and check results. Only the committed range is pinned. Index and working-tree evidence assumes the writer has stopped.
+- `integrate --plan` and unconfirmed `release`: use the returned `cwd` and `argv` as data, not shell input. Inspect the plan before any authorized replay. The integration plan must match the tested target and head. Release confirmation binds the current archive inventory and recovery target.
+
+## Testing
+
 Run from the repository root:
 
 ```sh

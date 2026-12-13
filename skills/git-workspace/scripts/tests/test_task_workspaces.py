@@ -350,6 +350,87 @@ class TaskWorkspaceTests(unittest.TestCase):
         self.assertEqual(self.bases["api"], self.head(repo, other_branch))
         self.ok(self.cli("status", cwd=second / "worktree"))
 
+    def payload(self, *args, code=0, cwd=None):
+        result = self.cli(*args, "--json", cwd=cwd)
+        self.assertEqual(code, result.returncode, result.stdout + result.stderr)
+        self.assertEqual("", result.stderr)
+        data = json.loads(result.stdout)
+        self.assertIs(data["ok"], code == 0)
+        self.assertEqual(args[0], data["command"])
+        return data
+
+    def test_json_handoff_plans_pin_both_tips_and_preserve_scope(self):
+        # A plan prepares an exact invocation, not an approval or a branch update.
+        meta = self.payload("init", "--id", TASK_ID, "--repo", f"api={self.repos['api']}")
+        self.assertEqual({"api": str(self.repos["api"])}, meta["repos"])
+        created = self.payload(*self.create_args("smoke"), "--repo", "api")
+        tree = self.task / "work/api/smoke/worktree"
+        self.assertIn(str(tree), json.dumps(created, ensure_ascii=False))
+        head = self.commit(tree)
+        plan = self.payload("integrate", "--plan", "--target", "dev", cwd=tree)
+        self.assertEqual(str(self.task), plan["cwd"])
+        self.assertEqual(self.bases["api"], plan["expected_target"])
+        self.assertEqual(head, plan["expected_head"])
+        self.assertEqual(self.bases["api"], self.head(self.repos["api"]))
+        self.assertNotIn("--plan", plan["argv"])
+        result = json.loads(self.ok(self.run_command(self.task, *plan["argv"])))
+        self.assertTrue(result["ok"])
+        self.assertEqual(head, self.head(self.repos["api"]))
+        release = self.payload("release", "--merged-into", "dev", cwd=tree)
+        self.assertIn("NOTES.md", release["entries"])
+        self.assertIn("--confirm", release["argv"])
+        self.assertTrue(tree.is_dir())
+        released = json.loads(self.ok(self.run_command(self.task, *release["argv"])))
+        self.assertTrue(released["ok"])
+        self.assertFalse(tree.exists())
+        self.assertTrue((Path(released["archive"]) / "records/NOTES.md").is_file())
+
+    def test_integration_plan_refuses_dirty_trees_and_stale_replay(self):
+        # Both forms of integrate must share the same ancestry and checkout checks.
+        self.ok(self.init())
+        tree = self.create("api") / "worktree"
+        self.commit(tree)
+        target = self.repos["api"]
+        args = ["integrate", "--workspace-name", "smoke", "--repo", "api", "--target", "dev"]
+        for checkout in (tree, target):
+            draft = checkout / "draft.txt"
+            draft.write_text("keep")
+            self.payload(*args, "--plan", code=2)
+            self.assertEqual("keep", draft.read_text())
+            draft.unlink()
+        command = shlex.split(self.ok(self.cli(*args, "--plan")).splitlines()[-1])
+        self.assertEqual(str(CLI), command[0])
+        self.assertIn("--expected-head", command)
+        self.commit(tree, "new.txt")
+        self.refused(self.run_command(self.task, *command))
+        self.assertEqual(self.bases["api"], self.head(target))
+        plan = self.payload(*args, "--plan")
+        new_target = self.commit(target, "target.txt")
+        self.refused(self.run_command(self.task, *plan["argv"]))
+        self.payload(*args, "--plan", code=2)
+        self.assertEqual(new_target, self.head(target))
+
+    def test_json_errors_are_unambiguous_and_cannot_authorize_writes(self):
+        # Usage and runtime errors must be a single machine-readable failure, not mixed output.
+        self.ok(self.init())
+        tree = self.create("api") / "worktree"
+        head = self.commit(tree)
+        select = ["--repo", "api", "--workspace-name", "smoke"]
+        for invalid in (
+            ["integrate", *select],
+            ["integrate", *select, "--target", "dev"],
+            ["integrate", *select, "--target", "dev", "--expected-head", head],
+            ["integrate", *select, "--target", "dev", "--plan", "--expected-head", head],
+            ["status", "--repo", "missing"],
+            ["release", *select, "--confirm", "stale"],
+            ["create", "--repo", "api", "--batch", "missing.json"],
+            ["create", "--repo", "api", "--batch", "-", "--goal", "incompatible"],
+        ):
+            with self.subTest(args=invalid):
+                self.assertTrue(self.payload(*invalid, code=2)["error"])
+        self.assertTrue(tree.is_dir())
+        self.assertEqual(self.bases["api"], self.head(self.repos["api"]))
+
     def test_release_rejects_alias_directory_replaced_by_symlink(self):
         # A valid release plan must not follow a replaced path into another workspace.
         self.ok(self.init())

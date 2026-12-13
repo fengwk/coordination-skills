@@ -1,13 +1,15 @@
 ---
 name: git-workspace
-description: Manage isolated Git worktrees and handoff notes in one repository or a shared feature directory. Use to create or inspect coding workspaces, fast-forward a local target to a verified commit, or archive records and safely remove owned worktrees.
+description: Manage Git worktrees and handoffs in a repository or feature directory. Use to prepare parallel coding workspaces, collect changes for review, plan and apply a verified local fast-forward, or archive records and release owned worktrees.
 ---
 
 # Git workspace
 
 One workspace is one branch, one linked checkout (`worktree/`) and a sibling `NOTES.md`. Give it one writer at a time. Isolate builds, ports and test data too. A small edit with no isolation or handoff requirement needs no workspace.
 
-Use `scripts/git-workspace-cli` from **this installed skill**. In the examples, `ws` means its absolute path, not a global command. Run from the repository or feature directory as indicated, quoting paths. Use the host's working-directory option when available. The CLI needs a POSIX shell, Python 3.8+ and Git. It does not decide acceptance, run project tests, fetch, push or publish.
+`ws` below means the absolute path to this skill's `scripts/git-workspace-cli`, not a global command. Run it from the indicated directory. It uses a POSIX shell, Python 3.8+ standard library and Git. It does not run tests, judge acceptance or push.
+
+Use plain text for compact answers. Append `--json` to a command for automation. Exit `0` means the operation succeeded, `1` means incomplete results or diff findings (inspect the output), `2` means an error. Never infer completion from a Git status or retry a partial write blindly.
 
 ## Choose one layout
 
@@ -37,7 +39,20 @@ ws status --repo api --workspace-name query
 - In the feature root, `list` groups workspaces by repository. Pass `--repo <alias>` to scope each other operation, **including integration and release**. Workspaces live under `work/<alias>/<name>/` on branches `worktree/<id>/<alias>/<name>`. This does not check out a different branch in the source directory or require its `.workspace/`.
 - A repository alias is not a Git remote. Each repository has its own base, target, verification and recovery branch. Keep joint test evidence outside the workspaces being retired.
 
-## Create, hand off and resume
+## Prepare ready slices
+
+For several independent slices in **one repository**, use `ws create --repo api --batch ready.json` or pipe the array to `--batch -`. Omit `--repo api` in repository mode. Each base must already exist; do not include a parent and a child based on that new parent in the same request.
+
+```json
+[
+  {"name":"filters","base_ref":"worktree/orders/api/int","goal":"Validate filters","acceptance":["Invalid dates fail"]},
+  {"name":"csv","base_ref":"worktree/orders/api/int","goal":"Escape CSV cells","acceptance":["Quotes round-trip"],"boundary":["CSV encoder only"]}
+]
+```
+
+The CLI preflights the entire input and pins the bases before creating any workspace. A runtime failure stops the batch without rolling back earlier items. Inspect the failed item, including any partial files, and do not recreate successful ones. `boundary` and `context` are optional arrays of strings.
+
+## Hand off and resume
 
 Use simple unique slugs for workspace names, IDs and aliases. `--base-ref` resolves to a commit; a local branch also becomes the upstream. Use the actual parent workspace branch as a child's base to link shared context and show the hierarchy in `list`. Add repeatable `--acceptance`, `--boundary` and `--context` arguments as needed. Start project commands in the printed `Workspace workdir`, not in the record directory.
 
@@ -50,16 +65,25 @@ Use simple unique slugs for workspace names, IDs and aliases. `--base-ref` resol
 
 Keep shared facts once, in the parent's Context or a linked feature document. Keep code and build products in `worktree/`; keep handoff evidence that should be archived **beside** that directory. A cancellation is not a successful delivery.
 
-To resume, read the notes, inspect the workspace and check for active writers. `status` can infer the workspace from inside its checkout. `list` and `status` show Git facts: HEAD, upstream relation and uncommitted changes. `merged` describes reachability, not review or business acceptance. Inspect unexpected ownership, missing worktrees or an in-progress Git operation before attempting a write.
+Use `list` for the tree and `status` for full revisions and paths. A slice can be behind its upstream even before its first commit. On resumption, reconcile notes with the checkout and active writers. Inside a registered checkout, omit the workspace name and repository selector for `status` or `review`.
+
+## Collect review evidence
+
+```sh
+ws review --repo api --workspace-name query
+```
+
+Freeze writes. Compare the recorded creation commit to HEAD, then inspect staged, unstaged and untracked changes separately. Use the reported commands to read the actual diffs and inspect new files; untracked contents are not included. A clean `diff --check` does not prove correctness. Verify the code and tests yourself.
 
 ## Integrate an authorized, verified revision
 
-Prepare and test the combined candidate in isolation. Record the full **target commit T it contains** and the full **verified candidate HEAD C**. In repository mode omit `--repo api` from these examples.
+Prepare the combined candidate in isolation. Preview the exact target and candidate without moving either:
 
 ```sh
-ws integrate --repo api --workspace-name int --target dev \
-  --expected-target "$T" --expected-head "$C"
+ws integrate --repo api --workspace-name int --target dev --plan
 ```
+
+Review and test that pair. Only when authorized, run the printed command from the indicated directory. It contains both required full IDs (`--expected-target`, `--expected-head`). The plan is neither approval nor a guarantee that hooks or checkout updates will succeed.
 
 This only fast-forwards a local branch. It checks both tips and ancestry, rejects dirty or busy checkouts and updates an existing target checkout with its index. It does not merge divergent work, resolve conflicts, stash or clean up. If either revision changes, review and verify the new result; do not simply substitute new IDs. After an error inspect the target before retrying: a post-merge check can fail after the branch moved.
 

@@ -26,6 +26,21 @@ class CliError(Exception):
     """An actionable failure; do not continue with destructive operations."""
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # Keep malformed requests on the same output channel as runtime failures.
+        raise CliError(f"{message}. See {self.prog} --help.")
+
+
+def emit(args, text: str, *, code: int = 0, **fields) -> int:
+    if args.json:
+        result = {"ok": code == 0, "command": args.command, **fields}
+        print(json.dumps(result, separators=(",", ":"), ensure_ascii=True))
+    else:
+        print(text, file=sys.stderr if code == 2 else sys.stdout)
+    return code
+
+
 def git(root: Path, *args: str, check: bool = True, input: str | None = None):
     return subprocess.run(
         ["git", *args],
@@ -504,27 +519,33 @@ def cmd_list(location: Location, args) -> None:
             show(name, 0, seen)
 
 
-def cmd_integrate(location: Location, args) -> None:
+def replay_command(ws: Workspace, args, *options: str) -> list[str]:
+    command = [str(Path(__file__).with_name("git-workspace-cli").resolve()), args.command,
+               "--workspace-name", ws.name]
+    if ws.layout.alias:
+        command.extend(["--repo", ws.layout.alias])
+    if args.json:
+        command.append("--json")
+    return [*command, *options]
+
+
+def cmd_integrate(location: Location, args) -> int:
     root = location.repo
     ws = workspace(location, args.workspace_name)
-    head = inspect(ws, clean=True, require_tree=True)
-    expected_head = require_commit_id(root, args.expected_head)
-    expected_target = require_commit_id(root, args.expected_target)
     if args.target == ws.branch:
         raise CliError("Target must differ from the workspace branch.")
-    if head != expected_head:
-        raise CliError("Candidate HEAD changed; review and verify the new commit.")
+    head = inspect(ws, clean=True, require_tree=True)
     target = local_branch(root, args.target)
-    if target != expected_target:
-        raise CliError(
-            "Target advanced or changed; merge its current tip into the candidate and verify again."
-        )
+    if not args.plan:
+        if head != require_commit_id(root, args.expected_head):
+            raise CliError("Candidate HEAD changed; review and verify the new commit.")
+        if target != require_commit_id(root, args.expected_target):
+            raise CliError(
+                "Target advanced or changed; merge its current tip into the candidate and verify again."
+            )
     require_ancestor(root, target, head)
     checked_out = branch_worktree(root, args.target)
-    if checked_out is None:
-        git(root, "update-ref", f"refs/heads/{args.target}", head, target)
-    else:
-        # Updating only the ref would leave the checked-out index and files stale.
+    if checked_out is not None:
         plain_directory(checked_out)
         if not checked_out.is_dir():
             raise CliError(f"Target worktree is missing: {checked_out}")
@@ -537,6 +558,20 @@ def cmd_integrate(location: Location, args) -> None:
         require_idle(checked_out)
         if dirty(checked_out):
             raise CliError(f"Target worktree has uncommitted changes: {checked_out}")
+    if args.plan:
+        command = replay_command(ws, args, "--target", args.target,
+                                 "--expected-target", target, "--expected-head", head)
+        cwd = str(location.task_root or root)
+        return emit(
+            args, f"Preflight only. After review, tests and authorization, run from {cwd}:\n"
+            f"{shlex.join(command)}", plan=True, repo=location.alias, name=ws.name,
+            branch=ws.branch, target=args.target, expected_target=target, expected_head=head,
+            cwd=cwd, argv=command,
+        )
+    if checked_out is None:
+        git(root, "update-ref", f"refs/heads/{args.target}", head, target)
+    else:
+        # Updating only the ref would leave the checked-out index and files stale.
         git(
             checked_out,
             "merge",
@@ -552,7 +587,9 @@ def cmd_integrate(location: Location, args) -> None:
             )
     if local_branch(root, args.target) != head:
         raise CliError("Target changed during integration; inspect before proceeding.")
-    print(f"Integrated {head} into {args.target}. No push or release performed.")
+    return emit(args, f"Integrated {head} into {args.target}. No push or release performed.",
+                plan=False, repo=location.alias, name=ws.name, target=args.target,
+                previous_target=target, head=head)
 
 
 def file_digest(path: Path) -> str:
@@ -698,7 +735,7 @@ def delete_merged_branch(ws: Workspace, snapshot: dict) -> None:
     git(ws.repo, "config", "--remove-section", f"branch.{ws.branch}", check=False)
 
 
-def cmd_release(location: Location, args) -> None:
+def cmd_release(location: Location, args) -> int:
     ws = workspace(location, args.workspace_name)
     snapshot = release_snapshot(ws, args.merged_into)
     token = confirmation(snapshot)
@@ -707,40 +744,32 @@ def cmd_release(location: Location, args) -> None:
             item for item in snapshot["records"].values() if item["type"] == "file"
         ]
         entries = sorted({path.split("/")[0] for path in snapshot["records"]})
-        print(f"Release plan: {ws.name}\nCommit: {snapshot['commit_hash']}")
-        print(
-            f"Archive all records outside worktree/: {len(files)} files, "
-            f"{sum(item['size'] for item in files)} bytes"
-        )
-        print(f"Entries: {json.dumps(entries, ensure_ascii=True)}")
-        print(f"Archive parent: {ws.archives}")
-        print(f"Remove workspace: {ws.root}")
-        print("Ignored worktree paths to discard (not archived):")
-        print(
-            json.dumps(snapshot["discarded_ignored_paths"], ensure_ascii=True, indent=2)
-        )
-        print(
-            f"Delete branch after verifying it is contained in {args.merged_into}."
-            if args.merged_into
-            else f"Preserve branch: {ws.branch}"
-        )
-        command = [
-            str(Path(__file__).with_name("git-workspace-cli").resolve()),
-            "release",
-            "--workspace-name",
-            ws.name,
-        ]
-        if ws.layout.alias is not None:
-            print(f"Run from task root: {ws.layout.task_root}")
-            command.extend(["--repo", ws.layout.alias])
+        size = sum(item["size"] for item in files)
+        discarded = snapshot["discarded_ignored_paths"]
+        cwd = str(location.task_root or ws.repo)
+        command = replay_command(ws, args)
         if args.merged_into:
             command.extend(["--merged-into", args.merged_into])
         command.extend(["--confirm", token])
-        print(
-            "No workspace or branch changed. Stop all workspace writers before confirming."
+        lines = [
+            f"Release plan: {ws.name}\nCommit: {snapshot['commit_hash']}",
+            f"Archive all records outside worktree/: {len(files)} files, {size} bytes",
+            f"Entries: {json.dumps(entries)}",
+            f"Archive parent: {ws.archives}",
+            f"Remove workspace: {ws.root}",
+            f"Ignored worktree paths to discard (not archived): {json.dumps(discarded)}",
+            (f"Delete branch after verifying it is contained in {args.merged_into}."
+             if args.merged_into else f"Preserve branch: {ws.branch}"),
+            f"No workspace or branch changed. Stop writers before confirming from {cwd}:",
+            shlex.join(command),
+        ]
+        return emit(
+            args, "\n".join(lines), plan=True, repo=location.alias, name=ws.name,
+            branch=ws.branch, head=snapshot["commit_hash"], merged_into=args.merged_into,
+            target_commit=snapshot["target_commit"], archive_parent=str(ws.archives),
+            remove=str(ws.root), discarded_ignored_paths=discarded, entries=entries,
+            files=len(files), bytes=size, cwd=cwd, argv=command,
         )
-        print(shlex.join(command))
-        return
     if args.confirm != token:
         raise CliError(
             "Release plan changed or confirmation is invalid; request a fresh plan."
@@ -761,10 +790,11 @@ def cmd_release(location: Location, args) -> None:
             f"Release incomplete; verified archive is at {archive}. "
             f"Inspect remaining workspace and branch before retrying.\n{exc}"
         ) from exc
-    print(f"Release complete.\nArchive: {archive}")
-    print(
-        f"Branch: {'deleted; code retained in ' + args.merged_into if args.merged_into else 'preserved: ' + ws.branch}"
-    )
+    outcome = (f"deleted; code retained in {args.merged_into}" if args.merged_into
+               else f"preserved: {ws.branch}")
+    return emit(args, f"Release complete.\nArchive: {archive}\nBranch: {outcome}",
+                plan=False, repo=location.alias, name=ws.name, archive=str(archive),
+                branch=ws.branch, deleted=args.merged_into is not None, merged_into=args.merged_into)
 
 
 TASK_CONFIG = ".git-workspace.json"
@@ -803,7 +833,7 @@ def unique_keys(pairs):
     result = {}
     for key, value in pairs:
         if key in result:
-            raise CliError(f"Duplicate key in {TASK_CONFIG}: {key}")
+            raise CliError(f"Duplicate key in JSON: {key}")
         result[key] = value
     return result
 
@@ -871,7 +901,7 @@ def checked_repository(root: Path, path: Path) -> Path:
     return path
 
 
-def cmd_init(root: Path, args) -> None:
+def cmd_init(root: Path, args) -> int:
     require_task_root(root)
     task_slug(args.id, "task id")
     config = root / TASK_CONFIG
@@ -906,7 +936,8 @@ def cmd_init(root: Path, args) -> None:
                 finally:
                     if staged.exists():
                         staged.unlink()
-    print(f"Task root: {root}\nTask id: {args.id}\nRepositories: {', '.join(sorted(updated))}")
+    return emit(args, f"Task root: {root}\nTask id: {args.id}\nRepositories: {', '.join(sorted(updated))}",
+                task_root=str(root), id=args.id, repos=updated)
 
 
 def task_location(root: Path, task_id: str, repos: dict, alias: str) -> Location:
@@ -945,19 +976,55 @@ def linked_task(tree: Path) -> Location | None:
     return location
 
 
-def dispatch(location: Location, args) -> None:
-    if args.command in {"create", "integrate", "release"}:
+def read_batch(source: str) -> list:
+    try:
+        if source == "-":
+            if sys.stdin.isatty():
+                raise CliError("Pipe a JSON array to --batch - or specify a JSON file.")
+            text = sys.stdin.read()
+        else:
+            path = Path(source)
+            if not path.is_file():
+                raise CliError(f"Expected a batch JSON file: {path}")
+            text = path.read_text(encoding="utf-8")
+        items = json.loads(text, object_pairs_hook=unique_keys)
+    except (ValueError, RecursionError) as exc:
+        raise CliError(f"Invalid batch JSON: {exc}") from exc
+    if not isinstance(items, list) or not items:
+        raise CliError("--batch requires a non-empty JSON array of workspace objects.")
+    return items
+
+
+def dispatch(location: Location, args) -> int:
+    if args.command == "create":
+        single = (args.workspace_name, args.base_ref, args.goal, args.acceptance)
+        if args.batch is None:
+            if not all(single):
+                raise CliError("create requires --workspace-name, --base-ref, --goal and --acceptance or --batch.")
+        else:
+            if any(v is not None for v in single) or args.boundary or args.context:
+                raise CliError("--batch cannot be combined with single-workspace fields.")
+            # Never hold a repository lock while waiting for the input stream.
+            args.items = read_batch(args.batch)
+            args.func = cmd_batch
+    if args.command == "integrate":
+        provided = (args.expected_target is not None, args.expected_head is not None)
+        if args.plan and any(provided):
+            raise CliError("--plan cannot be combined with expected commits.")
+        if not args.plan and not all(provided):
+            raise CliError("Pass both --expected-target and --expected-head or use --plan for a preview.")
+    if args.command == "create" or (args.command == "integrate" and not args.plan) or (
+        args.command == "release" and args.confirm is not None
+    ):
         with repository_lock(location.repo):
-            args.func(location, args)
-    else:
-        args.func(location, args)
+            return args.func(location, args)
+    return args.func(location, args)
 
 
-def run_command(args) -> None:
+def run_command(args) -> int:
     cwd = Path.cwd()
     if args.command == "init":
-        cmd_init(cwd, args)
-        return
+        return cmd_init(cwd, args)
     if len(args.repo) > 1:
         raise CliError("Only init accepts multiple --repo arguments.")
     selected = args.repo[0] if args.repo else None
@@ -969,34 +1036,25 @@ def run_command(args) -> None:
         location = linked_task(tree) or Location(Path(worktrees(tree)[0]["worktree"]).resolve())
         if selected is not None and selected != location.alias:
             raise CliError(f"Current checkout does not belong to repository alias {selected}.")
-        dispatch(location, args)
-        return
+        return dispatch(location, args)
     if not os.path.lexists(cwd / TASK_CONFIG):
         top.check_returncode()
     require_task_root(cwd)
     task_id, repos = read_task(cwd)
     if selected is not None:
-        location = task_location(cwd, task_id, repos, selected)
-        if args.command == "list":
-            print(f"Repository: {location.alias}")
-        dispatch(location, args)
-    elif args.command == "list":
-        for alias in sorted(repos):
-            print(f"Repository: {alias}")
-            try:
-                dispatch(task_location(cwd, task_id, repos, alias), args)
-            except (CliError, OSError, subprocess.CalledProcessError) as exc:
-                print(f"Needs inspection: {exc}")
-    else:
-        raise CliError("--repo is required from a task root.")
+        return dispatch(task_location(cwd, task_id, repos, selected), args)
+    if args.command == "list":
+        return list_all(cwd, task_id, repos, args)
+    raise CliError("--repo is required from a task root.")
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(
+    parser = Parser(
         prog="git-workspace-cli",
-        description="Create, inspect, fast-forward and safely release Git workspaces.",
-        epilog="No command runs project tests or pushes. Exit status: 0 on success; "
-        "2 on error. Inspect the reported state before retrying a partial operation.",
+        description="Create, inspect, review, fast-forward and safely release Git workspaces.",
+        epilog="Append --json to a command for one JSON result. No tests or pushes. "
+        "Exit status: 0 on success; 1 on incomplete results or review findings; "
+        "2 on error. Inspect reported state before retrying.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
     init = commands.add_parser("init", help="Initialize a non-Git task root or add repositories.")
@@ -1005,22 +1063,19 @@ def build_parser():
         "--repo", action="append", required=True, metavar="ALIAS=PATH",
         help="Repeatable: register a main Git repository root.",
     )
-    listing = commands.add_parser("list", help="List workspaces and structural problems.")
+    listing = commands.add_parser("list", help="Compact workspace tree; exit 1 if incomplete.")
     listing.set_defaults(func=cmd_list)
     create = commands.add_parser(
-        "create", help="Create a branch, worktree and task notes."
+        "create", help="Create one workspace or a batch of independent workspaces.",
+        epilog='Specify --workspace-name, --base-ref, --goal and --acceptance or use '
+        '--batch with a JSON array: [{"name":"ui","base_ref":"dev","goal":"Filter",'
+        '"acceptance":["UI test passes"]}]. Optional arrays: boundary, context. '
+        'Preflight all items before creating any. Runtime failures preserve partial work.',
     )
-    create.add_argument(
-        "--workspace-name",
-        required=True,
-        help="Unique slug of letters, digits, . _ -; used in the workspace branch.",
-    )
-    create.add_argument(
-        "--base-ref",
-        required=True,
-        help="Starting point; a local branch also becomes the base that list compares.",
-    )
-    create.add_argument("--goal", required=True, help="What the task must achieve.")
+    create.add_argument("--batch", metavar="FILE", help="JSON array for one repository; - reads stdin.")
+    create.add_argument("--workspace-name", help="Unique workspace slug using letters, digits, . _ -.")
+    create.add_argument("--base-ref", help="Starting revision; a local branch becomes the upstream.")
+    create.add_argument("--goal", help="What the task must achieve.")
     create.add_argument(
         "--boundary",
         action="append",
@@ -1030,7 +1085,6 @@ def build_parser():
     create.add_argument(
         "--acceptance",
         action="append",
-        required=True,
         help="Repeatable: a verifiable completion condition.",
     )
     create.add_argument(
@@ -1043,25 +1097,28 @@ def build_parser():
     status = commands.add_parser(
         "status", help="Inspect Git state; does not judge task completion."
     )
-    status.add_argument("--workspace-name", help="Defaults to the workspace that contains the current directory.")
     status.set_defaults(func=cmd_status)
+    review = commands.add_parser(
+        "review", help="Collect changes and diff checks, not an acceptance decision.",
+        description="Compare the recorded base to HEAD, the index and the working tree. "
+        "List untracked paths separately. Does not run tests or read untracked contents.",
+    )
+    review.set_defaults(func=cmd_review)
     integrate = commands.add_parser(
         "integrate",
         help="Fast-forward a local target to an already verified candidate.",
         epilog="Example: integrate --workspace-name feature --target dev "
         "--expected-target <full-base-sha> --expected-head <full-verified-sha>",
     )
-    integrate.add_argument("--workspace-name", help="Defaults to the workspace that contains the current directory.")
+    integrate.add_argument("--plan", action="store_true", help="Check without updating; print a command pinned to both current tips.")
     integrate.add_argument(
         "--target", required=True, help="Existing local branch; never a remote ref."
     )
     integrate.add_argument(
-        "--expected-target",
-        required=True,
-        help="Full target commit used for verification.",
+        "--expected-target", help="Full target commit used for verification. Required unless planning.",
     )
     integrate.add_argument(
-        "--expected-head", required=True, help="Full verified workspace commit."
+        "--expected-head", help="Full verified workspace commit. Required unless planning."
     )
     integrate.set_defaults(func=cmd_integrate)
     release = commands.add_parser(
@@ -1070,7 +1127,6 @@ def build_parser():
         epilog="Example: release --workspace-name feature --merged-into dev; "
         "inspect the plan, then run its --confirm command.",
     )
-    release.add_argument("--workspace-name", help="Defaults to the workspace that contains the current directory.")
     release.add_argument(
         "--merged-into",
         help="Delete the workspace branch only if this local branch contains its tip.",
@@ -1080,7 +1136,12 @@ def build_parser():
         help="Exact token from a fresh release plan; does not bypass checks.",
     )
     release.set_defaults(func=cmd_release)
-    for command in (listing, create, status, integrate, release):
+    for command in (init, listing, create, status, review, integrate, release):
+        command.allow_abbrev = False
+        command.add_argument("--json", action="store_true", help="Print one JSON object to stdout.")
+    for command in (status, review, integrate, release):
+        command.add_argument("--workspace-name", help="Defaults to the workspace containing the current checkout.")
+    for command in (listing, create, status, review, integrate, release):
         command.add_argument(
             "--repo", action="append", default=[], metavar="ALIAS",
             help="Select one registered repository. At a task root only list can omit this.",
@@ -1089,20 +1150,18 @@ def build_parser():
 
 
 def main(argv=None) -> int:
-    args = build_parser().parse_args(argv)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    args = argparse.Namespace(command=argv[0] if argv else None, json="--json" in argv)
     try:
+        args = build_parser().parse_args(argv)
         if shutil.which("git") is None:
             raise CliError("Git is required; install it and ensure git is on PATH.")
-        run_command(args)
-        return 0
-    except (CliError, OSError, subprocess.CalledProcessError) as exc:
-        detail = (
-            exc.stderr.strip()
-            if isinstance(exc, subprocess.CalledProcessError)
-            else str(exc)
-        )
-        print(f"Error: {detail}", file=sys.stderr)
-        return 2
+        return run_command(args)
+    except (CliError, OSError, UnicodeError, subprocess.CalledProcessError) as exc:
+        detail = str(exc)
+        if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+            detail = exc.stderr.strip()
+        return emit(args, f"Error: {detail}", code=2, error=detail)
 
 
 if __name__ == "__main__":
