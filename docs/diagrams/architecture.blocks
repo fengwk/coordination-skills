@@ -1,0 +1,26 @@
+---
+title: The coordinator verifies what each coding agent delivers
+---
+blocks
+col
+  grid 3
+    card You {ext @user}
+      Set scope and acceptance
+      Authorize target updates
+    card Coordinator {accent @lead}
+      coding-coordination
+      Plan, review and integrate
+    card Coding subagents {info @workers}
+      Own separate changes
+      Return code and test results
+  box git-workspace · Two layouts, one Git workflow {@git}
+    grid 2
+      card Repository
+        .workspace/<name>/
+        Keep work and handoffs in the project
+      card Feature directory
+        work/<repo>/<name>/
+        Track one or more repos in TASK.md
+user => lead
+lead => workers
+lead -> git: Manage workspaces

@@ -1,0 +1,26 @@
+---
+title: 主 Agent 负责验收，子 Agent 在独立工作区交付
+---
+blocks
+col
+  grid 3
+    card 你 {ext @user}
+      确定需求、基线和验收标准
+      决定是否合入目标分支
+    card 主 Agent {accent @lead}
+      coding-coordination
+      拆分依赖 · 审查代码 · 集成验证
+    card 子 Agent {info @workers}
+      每人独占一个写入范围
+      实现、测试并交回提交或补丁
+  box git-workspace · 两种布局，共用一套 Git 操作 {@git}
+    grid 2
+      card 仓库模式
+        .workspace/<name>/
+        在项目内组织切片与交接记录
+      card 需求目录模式
+        work/<repo>/<name>/
+        用 TASK.md 协调一到多个仓库
+user => lead
+lead => workers
+lead -> git: 创建、检查与归档

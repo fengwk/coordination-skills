@@ -1,0 +1,36 @@
+---
+title: 订单筛选 · 前端返工不阻塞后端导出
+---
+blocks
+col
+  card 统一契约，并行派发 A 和 B {@contract accent}
+    约定起始日和结束日都包含在筛选范围内
+  row
+    box 后端 · api
+      col
+        card 查询接口 {info #A @query}
+          实现筛选，覆盖日期边界
+        card 审查通过 · 合入 api/int {@gate}
+        card CSV 导出 {info #C @export}
+          基于已合入的查询代码开发
+        card 审查导出，合入后验证 api/int {ok @api}
+    box 前端 · web
+      col
+        card 筛选页面 {info #B @ui}
+          按契约构造查询和导出请求
+        card 审查发现遗漏结束日 {warn @review}
+        card 修正筛选边界 {info #B @fix}
+          复用原工作区，补回归测试
+        card 复审通过，保留 web/ui 提交 {ok @web}
+  card 固定两仓的候选提交，联合验证 {accent @final}
+    核对页面和 CSV 中的订单编号是否一致
+contract => query
+contract => ui
+query -> gate
+gate => export
+export -> api
+ui -> review
+review ~> fix
+fix -> web
+api => final
+web => final
