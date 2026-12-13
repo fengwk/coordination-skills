@@ -44,6 +44,7 @@ class TaskWorkspaceTests(unittest.TestCase):
             self.git(repo, "config", "user.email", "workspace@example.invalid")
             self.git(repo, "config", "core.hooksPath", str(home / "no-hooks"))
             (repo / ".gitignore").write_text("build/\n", encoding="utf-8")
+            self.git(repo, "add", ".gitignore")
             self.commit(repo, "README.md", f"{alias} base\n")
         self.bases = {alias: self.head(repo) for alias, repo in self.repos.items()}
 

@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -46,13 +47,8 @@ def worktrees(root: Path) -> list[dict[str, str]]:
     ]
 
 
-def repo_root() -> Path:
-    root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").stdout.strip())
-    return Path(worktrees(root)[0]["worktree"]).resolve()
-
-
 def common_dir(root: Path) -> Path:
-    path = Path(git(root, "rev-parse", "--git-common-dir").stdout.strip())
+    path = Path(git(root, "rev-parse", "--git-common-dir").stdout[:-1])
     return (root / path).resolve()
 
 
@@ -87,8 +83,24 @@ def try_lock(handle) -> bool:
 def repository_lock(root: Path):
     """Serialize cooperating CLI writers across all linked worktrees."""
     path = common_dir(root) / "git-workspace.lock"
-    with path.open("a+b") as handle:
-        if os.name == "nt" and path.stat().st_size == 0:
+    with writer_lock(path):
+        yield
+
+
+@contextmanager
+def writer_lock(path: Path, *, secure: bool = False):
+    def opener(filename, flags):
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        return os.open(filename, flags, 0o600)
+
+    if secure:
+        plain_file(path, missing_ok=True)
+    with open(path, "a+b", opener=opener if secure else None) as handle:
+        if secure:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise CliError(f"Expected a private regular file: {path}")
+        if os.name == "nt" and os.fstat(handle.fileno()).st_size == 0:
             # msvcrt locks a byte range, so the file needs a byte to lock.
             handle.write(b"\0")
             handle.flush()
@@ -109,6 +121,17 @@ def plain_directory(path: Path) -> None:
         raise CliError(f"Expected a real directory, not a link or file: {path}")
 
 
+def plain_file(path: Path, *, missing_ok: bool = False) -> None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if missing_ok:
+            return
+        raise
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise CliError(f"Expected a regular file, not a link or special file: {path}")
+
+
 def validate_name(name: str) -> None:
     if (
         not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name)
@@ -119,18 +142,59 @@ def validate_name(name: str) -> None:
 
 
 @dataclass(frozen=True)
+class Location:
+    repo: Path
+    task_root: Path | None = None
+    task_id: str | None = None
+    alias: str | None = None
+
+    @property
+    def directory(self) -> Path:
+        if self.task_root is not None:
+            return self.task_root / "work" / self.alias
+        return self.repo / ".workspace"
+
+    @property
+    def archives(self) -> Path:
+        if self.task_root is not None:
+            return self.task_root / "archives" / self.alias
+        return self.directory / ".archives"
+
+    @property
+    def branch_prefix(self) -> str:
+        return f"worktree/{self.task_id}/{self.alias}/" if self.alias else "worktree/"
+
+    def check_layout(self) -> None:
+        if self.task_root is not None:
+            for path in (self.directory.parent, self.directory, self.archives.parent, self.archives):
+                plain_directory(path)
+                if os.path.lexists(path / ".git"):
+                    raise CliError(f"Task layout must not contain a Git repository: {path}")
+        else:
+            plain_directory(self.directory)
+
+
+@dataclass(frozen=True)
 class Workspace:
     repo: Path
     name: str
+    location: Location | None = None
 
     def __post_init__(self):
         validate_name(self.name)
-        for path in (self.repo / ".workspace", self.root, self.tree, self.archives):
+        self.layout.check_layout()
+        for path in (self.root, self.tree, self.archives):
             plain_directory(path)
+        if self.layout.task_root is not None and os.path.lexists(self.root / ".git"):
+            raise CliError(f"Workspace records directory must not be a Git repository: {self.root}")
+
+    @property
+    def layout(self) -> Location:
+        return self.location or Location(self.repo)
 
     @property
     def root(self) -> Path:
-        return self.repo / ".workspace" / self.name
+        return self.layout.directory / self.name
 
     @property
     def tree(self) -> Path:
@@ -138,20 +202,27 @@ class Workspace:
 
     @property
     def archives(self) -> Path:
-        return self.repo / ".workspace" / ".archives"
+        return self.layout.archives
 
     @property
     def branch(self) -> str:
-        return f"worktree/{self.name}"
+        return self.layout.branch_prefix + self.name
 
 
-def workspace(root: Path, name: str | None) -> Workspace:
+def workspace(root: Path, args) -> Workspace:
+    name = args.workspace_name
+    location = args.location
     if name is None:
-        try:
-            name = Path.cwd().resolve().relative_to(root / ".workspace").parts[0]
-        except (ValueError, IndexError) as exc:
-            raise CliError("--workspace-name is required outside a workspace.") from exc
-    return Workspace(root, name)
+        if location.task_root is not None:
+            name = args.inferred_name
+            if name is None:
+                raise CliError("--workspace-name is required outside a workspace.")
+        else:
+            try:
+                name = Path.cwd().resolve().relative_to(location.directory).parts[0]
+            except (ValueError, IndexError) as exc:
+                raise CliError("--workspace-name is required outside a workspace.") from exc
+    return Workspace(root, name, location)
 
 
 def ref_commit(root: Path, ref: str) -> str:
@@ -222,6 +293,12 @@ def dirty(tree: Path) -> bool:
     )
 
 
+def require_checkout(repo: Path, tree: Path) -> None:
+    actual = Path(git(tree, "rev-parse", "--show-toplevel").stdout[:-1]).resolve()
+    if actual != tree or common_dir(tree) != common_dir(repo):
+        raise CliError(f"Worktree belongs to a different repository: {tree}")
+
+
 def inspect(ws: Workspace, *, clean: bool = False, require_tree: bool = False) -> str:
     if not ws.root.is_dir():
         raise CliError(f"Workspace root is missing: {ws.root}")
@@ -236,15 +313,11 @@ def inspect(ws: Workspace, *, clean: bool = False, require_tree: bool = False) -
             raise CliError(f"Not a registered Git worktree: {ws.tree}")
         if entries[0].get("branch") != f"refs/heads/{ws.branch}":
             raise CliError(f"worktree branch must be '{ws.branch}'.")
-        actual = Path(
-            git(ws.tree, "rev-parse", "--show-toplevel").stdout.strip()
-        ).resolve()
-        if actual != ws.tree or common_dir(ws.tree) != common_dir(ws.repo):
-            raise CliError(f"Worktree belongs to a different repository: {ws.tree}")
+        require_checkout(ws.repo, ws.tree)
         require_idle(ws.tree)
         if clean and dirty(ws.tree):
             raise CliError(f"worktree has uncommitted changes: {ws.tree}")
-    elif require_tree or registered is not None:
+    elif require_tree or registered is not None or ws.layout.task_root is not None:
         raise CliError(f"Worktree is missing; inspect its Git registration: {ws.tree}")
     return local_branch(ws.repo, ws.branch)
 
@@ -325,7 +398,7 @@ def base_relation(ws: Workspace) -> str:
 
 
 def cmd_create(root: Path, args) -> None:
-    ws = workspace(root, args.workspace_name)
+    ws = workspace(root, args)
     for name in ("goal", "acceptance"):
         values = [args.goal] if name == "goal" else args.acceptance
         if any(not value.strip() for value in values):
@@ -340,11 +413,21 @@ def cmd_create(root: Path, args) -> None:
     base = ref_commit(root, args.base_ref)
     upstream = local_branch_name(root, args.base_ref)
     shared = None
-    if upstream and upstream.startswith("worktree/"):
-        candidate = upstream[len("worktree/") :]
-        if (root / ".workspace" / candidate / "NOTES.md").is_file():
-            shared = candidate
-    ignore_workspace(root)
+    prefix = ws.layout.branch_prefix
+    if upstream and upstream.startswith(prefix):
+        candidate = upstream[len(prefix) :]
+        if ws.layout.task_root is None:
+            if (ws.layout.directory / candidate / "NOTES.md").is_file():
+                shared = candidate
+        elif "/" not in candidate:
+            parent = ws.layout.directory / candidate
+            if branch_worktree(root, upstream) == parent / "worktree":
+                Workspace(root, candidate, ws.layout)  # Validate the shared context path.
+                notes = parent / "NOTES.md"
+                if notes.is_file() and not notes.is_symlink():
+                    shared = candidate
+    if ws.layout.task_root is None:
+        ignore_workspace(root)
     ws.root.mkdir(parents=True)
     try:
         git(root, "worktree", "add", "-b", ws.branch, str(ws.tree), base)
@@ -379,39 +462,43 @@ def show_status(ws: Workspace, indent: str = "") -> None:
 
 
 def cmd_status(root: Path, args) -> None:
-    show_status(workspace(root, args.workspace_name))
+    show_status(workspace(root, args))
 
 
 def cmd_list(root: Path, args) -> None:
-    directory = root / ".workspace"
-    plain_directory(directory)
+    location = args.location
+    directory = location.directory
+    location.check_layout()
     items = sorted(directory.iterdir()) if directory.exists() else []
     items = [item for item in items if not item.name.startswith(".") and item.is_dir()]
     if not items:
         print("No active workspaces found.")
         print(
-            "Create: git-workspace-cli create --workspace-name <name> --base-ref <ref> "
+            "Create: git-workspace-cli create "
+            + (f"--repo {location.alias} " if location.alias else "")
+            + "--workspace-name <name> --base-ref <ref> "
             '--goal "<goal>" --acceptance "<acceptance>"'
         )
     names = [item.name for item in items]
     parents = {}
+    prefix = location.branch_prefix
     for name in names:
         upstream = git(
             root,
             "rev-parse",
             "--abbrev-ref",
-            f"worktree/{name}@{{upstream}}",
+            f"{prefix}{name}@{{upstream}}",
             check=False,
         ).stdout.strip()
         parent = (
-            upstream[len("worktree/") :] if upstream.startswith("worktree/") else None
+            upstream[len(prefix) :] if upstream.startswith(prefix) else None
         )
         parents[name] = parent if parent in names and parent != name else None
 
     def show(name: str, depth: int, seen: set) -> None:
         indent = "  " * depth
         try:
-            show_status(workspace(root, name), indent)
+            show_status(Workspace(root, name, location), indent)
         except (CliError, subprocess.CalledProcessError) as exc:
             print(f"{indent}Workspace: {name}\n{indent}Needs inspection: {exc}")
         print()
@@ -430,7 +517,7 @@ def cmd_list(root: Path, args) -> None:
 
 
 def cmd_integrate(root: Path, args) -> None:
-    ws = workspace(root, args.workspace_name)
+    ws = workspace(root, args)
     head = inspect(ws, clean=True, require_tree=True)
     expected_head = require_commit_id(root, args.expected_head)
     expected_target = require_commit_id(root, args.expected_target)
@@ -452,6 +539,8 @@ def cmd_integrate(root: Path, args) -> None:
         plain_directory(checked_out)
         if not checked_out.is_dir():
             raise CliError(f"Target worktree is missing: {checked_out}")
+        if ws.layout.task_root is not None:
+            require_checkout(root, checked_out)
         if (
             git(checked_out, "symbolic-ref", "HEAD").stdout.strip()
             != f"refs/heads/{args.target}"
@@ -537,7 +626,7 @@ def release_snapshot(ws: Workspace, merged_into: str | None) -> dict:
             raise CliError("Recovery target must differ from the workspace branch.")
         target = local_branch(ws.repo, merged_into)
         require_ancestor(ws.repo, head, target)
-    return {
+    snapshot = {
         "repository": str(ws.repo),
         "workspace_name": ws.name,
         "branch": ws.branch,
@@ -547,6 +636,17 @@ def release_snapshot(ws: Workspace, merged_into: str | None) -> dict:
         "records": record_manifest(ws.root, exclude_worktree=True),
         "discarded_ignored_paths": ignored_paths(ws),
     }
+    if ws.layout.task_root is not None:
+        snapshot.update(
+            task_root=str(ws.layout.task_root),
+            task_id=ws.layout.task_id,
+            repo_alias=ws.layout.alias,
+            git_common_dir=str(common_dir(ws.repo)),
+            workspace_path=str(ws.root),
+            worktree_path=str(ws.tree),
+            archive_parent=str(ws.archives),
+        )
+    return snapshot
 
 
 def confirmation(snapshot: dict) -> str:
@@ -611,7 +711,7 @@ def delete_merged_branch(ws: Workspace, snapshot: dict) -> None:
 
 
 def cmd_release(root: Path, args) -> None:
-    ws = workspace(root, args.workspace_name)
+    ws = workspace(root, args)
     snapshot = release_snapshot(ws, args.merged_into)
     token = confirmation(snapshot)
     if args.confirm is None:
@@ -642,6 +742,9 @@ def cmd_release(root: Path, args) -> None:
             "--workspace-name",
             ws.name,
         ]
+        if ws.layout.alias is not None:
+            print(f"Run from task root: {ws.layout.task_root}")
+            command.extend(["--repo", ws.layout.alias])
         if args.merged_into:
             command.extend(["--merged-into", args.merged_into])
         command.extend(["--confirm", token])
@@ -676,6 +779,231 @@ def cmd_release(root: Path, args) -> None:
     )
 
 
+TASK_CONFIG = ".git-workspace.json"
+
+
+def task_slug(value: str, label: str) -> None:
+    if (
+        not isinstance(value, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", value)
+        or ".." in value
+        or value.lower().endswith((".", ".lock"))
+    ):
+        raise CliError(f"Invalid {label}: expected a flat alphanumeric slug using . _ -.")
+
+
+def external_environment() -> None:
+    # Do not let inherited repository overrides change the identity selected by a path.
+    for key in (
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+        "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+    ):
+        if key in os.environ:
+            raise CliError(f"Unset {key} before using a task-root workspace.")
+
+
+def require_task_root(root: Path) -> None:
+    external_environment()
+    if any(os.path.lexists(path / ".git") for path in (root, *root.parents)) or not git(
+        root, "rev-parse", "--absolute-git-dir", check=False
+    ).returncode:
+        raise CliError(f"Task root must be outside Git repositories: {root}")
+
+
+def unique_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise CliError(f"Duplicate key in {TASK_CONFIG}: {key}")
+        result[key] = value
+    return result
+
+
+def validate_repos(repos: dict) -> None:
+    aliases = set()
+    paths = set()
+    for alias, raw in repos.items():
+        task_slug(alias, "repository alias")
+        if not isinstance(raw, str) or "\0" in raw:
+            raise CliError(f"Invalid repository path for {alias}.")
+        path = Path(raw)
+        if not path.is_absolute() or str(path) != raw or ".." in path.parts:
+            raise CliError(f"Expected an absolute, canonical repository path for {alias}: {raw}")
+        if alias.lower() in aliases or path in paths:
+            raise CliError(f"Conflicting repository alias or duplicate repository: {alias}={path}")
+        aliases.add(alias.lower())
+        paths.add(path)
+
+
+def read_task(root: Path) -> tuple[str, dict]:
+    path = root / TASK_CONFIG
+    plain_file(path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
+    except (ValueError, RecursionError) as exc:
+        raise CliError(f"Invalid task configuration: {path}") from exc
+    if not isinstance(data, dict) or data.keys() != {"id", "repos"} or not isinstance(
+        data["repos"], dict
+    ) or not data["repos"]:
+        raise CliError(f"Expected task id and a non-empty repository mapping in {path}.")
+    task_slug(data["id"], "task id")
+    validate_repos(data["repos"])
+    return data["id"], data["repos"]
+
+
+def checked_directory(path: Path) -> Path:
+    # Check before normalizing: a path such as link/../repo must not silently change meaning.
+    current = Path(path.anchor)
+    for part in path.parts[1:]:
+        current = current.parent if part == ".." else current / part
+        plain_directory(current)
+        if not current.is_dir():
+            raise CliError(f"Directory does not exist: {current}")
+    return current
+
+
+def checked_repository(root: Path, path: Path) -> Path:
+    for reserved in (root / "work", root / "archives"):
+        if path == reserved or reserved in path.parents:
+            raise CliError(f"Repository is inside reserved task layout: {path}")
+    dotgit = path / ".git"
+    if checked_directory(path) != path or dotgit.is_symlink() or not (
+        dotgit.is_file() or dotgit.is_dir()
+    ):
+        raise CliError(f"Expected a canonical main repository root: {path}")
+    top = git(path, "rev-parse", "--show-toplevel", check=False)
+    if (
+        top.returncode
+        or Path(top.stdout[:-1]) != path
+        or Path(worktrees(path)[0]["worktree"]) != path
+    ):
+        raise CliError(f"Expected a main Git repository root (not a linked worktree): {path}")
+    return path
+
+
+def cmd_init(root: Path, args) -> None:
+    require_task_root(root)
+    task_slug(args.id, "task id")
+    config = root / TASK_CONFIG
+    with writer_lock(root / (TASK_CONFIG + ".lock"), secure=True):
+        repos = {}
+        if os.path.lexists(config):
+            task_id, repos = read_task(root)
+            if args.id != task_id:
+                raise CliError(f"Task root is already initialized with id {task_id}.")
+        updated = dict(repos)
+        for spec in args.repo:
+            alias, separator, raw = spec.partition("=")
+            if not separator or not raw:
+                raise CliError("Expected --repo ALIAS=PATH.")
+            task_slug(alias, "repository alias")
+            path = checked_repository(root, checked_directory(root / raw))
+            Location(path, root, args.id, alias).check_layout()
+            if alias in updated and updated[alias] != str(path):
+                raise CliError(f"Repository alias {alias} already points to {updated[alias]}.")
+            updated[alias] = str(path)
+        validate_repos(updated)
+        if updated != repos:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=root, prefix=TASK_CONFIG + ".", delete=False
+            ) as handle:
+                staged = Path(handle.name)
+                try:
+                    json.dump({"id": args.id, "repos": updated}, handle, indent=2, sort_keys=True)
+                    handle.write("\n")
+                    handle.close()
+                    staged.replace(config)
+                finally:
+                    if staged.exists():
+                        staged.unlink()
+    print(f"Task root: {root}\nTask id: {args.id}\nRepositories: {', '.join(sorted(updated))}")
+
+
+def task_location(root: Path, task_id: str, repos: dict, alias: str) -> Location:
+    if alias not in repos:
+        raise CliError(f"Unknown repository alias: {alias}")
+    repo = checked_repository(root, Path(repos[alias]))
+    return Location(repo, root, task_id, alias)
+
+
+def linked_task(tree: Path, args) -> Location | None:
+    # Discover only the exact external layout from Git's actual checkout root;
+    # never read a config from inside the checkout or search arbitrary ancestors.
+    if len(tree.parents) < 4 or tree.name != "worktree" or tree.parents[2].name != "work":
+        return None
+    root = tree.parents[3]
+    if not os.path.lexists(root / TASK_CONFIG):
+        return None
+    entries = worktrees(tree)
+    if Path(entries[0]["worktree"]) == tree:
+        return None
+    require_task_root(root)
+    task_id, repos = read_task(root)
+    alias, name = tree.parents[1].name, tree.parent.name
+    location = task_location(root, task_id, repos, alias)
+    ws = Workspace(location.repo, name, location)
+    if (
+        location.repo != Path(entries[0]["worktree"])
+        or common_dir(tree) != common_dir(location.repo)
+        or not any(
+            Path(item["worktree"]) == ws.tree and item.get("branch") == f"refs/heads/{ws.branch}"
+            for item in worktrees(location.repo)
+        )
+    ):
+        raise CliError(f"Not a registered task worktree on branch {ws.branch}: {tree}")
+    if args.repo is not None and args.repo != alias:
+        raise CliError(f"Current task worktree belongs to repository {alias}, not {args.repo}.")
+    args.inferred_name = name
+    return location
+
+
+def dispatch(location: Location, args) -> None:
+    args.location = location
+    root = location.repo
+    if args.command in {"create", "integrate", "release"}:
+        with repository_lock(root):
+            args.func(root, args)
+    else:
+        args.func(root, args)
+
+
+def run_command(args) -> None:
+    cwd = Path.cwd()
+    if args.command == "init":
+        cmd_init(cwd, args)
+        return
+    args.inferred_name = None
+    top = git(cwd, "rev-parse", "--show-toplevel", check=False)
+    if top.returncode == 0:
+        tree = Path(top.stdout[:-1])
+        location = linked_task(tree, args)
+        if location is None:
+            if args.repo is not None:
+                raise CliError("--repo is only available in a task root or a registered task worktree.")
+            location = Location(Path(worktrees(tree)[0]["worktree"]).resolve())
+        dispatch(location, args)
+        return
+    if not os.path.lexists(cwd / TASK_CONFIG):
+        top.check_returncode()
+    require_task_root(cwd)
+    task_id, repos = read_task(cwd)
+    if args.repo is not None:
+        location = task_location(cwd, task_id, repos, args.repo)
+        if args.command == "list":
+            print(f"Repository: {location.alias}")
+        dispatch(location, args)
+    elif args.command == "list":
+        for alias in sorted(repos):
+            print(f"Repository: {alias}")
+            try:
+                dispatch(task_location(cwd, task_id, repos, alias), args)
+            except (CliError, OSError, subprocess.CalledProcessError) as exc:
+                print(f"Needs inspection: {exc}")
+    else:
+        raise CliError("--repo is required from a task root.")
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="git-workspace-cli",
@@ -684,16 +1012,21 @@ def build_parser():
         "2 on any error, with the workspace left in place for inspection.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser(
-        "list", help="List workspaces and structural problems."
-    ).set_defaults(func=cmd_list)
+    init = commands.add_parser("init", help="Initialize a non-Git task root or add repositories.")
+    init.add_argument("--id", required=True, help="Stable task id used in workspace branches.")
+    init.add_argument(
+        "--repo", action="append", required=True, metavar="ALIAS=PATH",
+        help="Repeatable: register a main Git repository root.",
+    )
+    listing = commands.add_parser("list", help="List workspaces and structural problems.")
+    listing.set_defaults(func=cmd_list)
     create = commands.add_parser(
         "create", help="Create a branch, worktree and task notes."
     )
     create.add_argument(
         "--workspace-name",
         required=True,
-        help="Unique slug of letters, digits, . _ -; the branch is worktree/<name>.",
+        help="Unique slug of letters, digits, . _ -; used in the workspace branch.",
     )
     create.add_argument(
         "--base-ref",
@@ -760,6 +1093,8 @@ def build_parser():
         help="Exact token from a fresh release plan; does not bypass checks.",
     )
     release.set_defaults(func=cmd_release)
+    for command in (listing, create, status, integrate, release):
+        command.add_argument("--repo", metavar="ALIAS", help="Repository registered in a task root.")
     return parser
 
 
@@ -768,12 +1103,7 @@ def main(argv=None) -> int:
     try:
         if shutil.which("git") is None:
             raise CliError("Git is required; install it and ensure git is on PATH.")
-        root = repo_root()
-        if args.command in {"create", "integrate", "release"}:
-            with repository_lock(root):
-                args.func(root, args)
-        else:
-            args.func(root, args)
+        run_command(args)
         return 0
     except (CliError, OSError, subprocess.CalledProcessError) as exc:
         detail = (
