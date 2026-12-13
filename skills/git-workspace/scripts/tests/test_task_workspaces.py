@@ -1,0 +1,301 @@
+"""Black-box regressions for the external task-directory CLI."""
+
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import tempfile
+import unittest
+
+
+CLI = Path(__file__).resolve().parents[1] / "git-workspace-cli"
+TASK_ID = "delivery"
+
+
+class TaskWorkspaceTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.task = self.root / "需求 目录"
+        self.task.mkdir()
+        home = self.root / "home"
+        home.mkdir()
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.env.update(
+            HOME=str(home),
+            USERPROFILE=str(home),
+            XDG_CONFIG_HOME=str(home / "config"),
+            XDG_DATA_HOME=str(home / "data"),
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_TERMINAL_PROMPT="0",
+            GIT_CEILING_DIRECTORIES=str(self.root),
+            LC_ALL="C",
+        )
+        self.repos = {"api": self.root / "后端 仓库", "web": self.root / "前端 仓库"}
+        for alias, repo in self.repos.items():
+            repo.mkdir()
+            self.git(repo, "init", "-b", "dev")
+            self.git(repo, "config", "user.name", "Task Workspace Test")
+            self.git(repo, "config", "user.email", "workspace@example.invalid")
+            self.git(repo, "config", "core.hooksPath", str(home / "no-hooks"))
+            (repo / ".gitignore").write_text("build/\n", encoding="utf-8")
+            self.commit(repo, "README.md", f"{alias} base\n")
+        self.bases = {alias: self.head(repo) for alias, repo in self.repos.items()}
+
+    def run_command(self, cwd, *args):
+        return subprocess.run(
+            args, cwd=cwd, env=self.env, capture_output=True, encoding="utf-8", timeout=30
+        )
+
+    def ok(self, result):
+        self.assertEqual(0, result.returncode, f"{result.args!r}\n{result.stdout}{result.stderr}")
+        return result.stdout
+
+    def refused(self, result):
+        self.assertNotEqual(0, result.returncode, f"{result.args!r}\n{result.stdout}{result.stderr}")
+
+    def git(self, cwd, *args):
+        return self.ok(self.run_command(cwd, "git", *args)).strip()
+
+    def cli(self, *args, cwd=None):
+        return self.run_command(cwd or self.task, str(CLI), *args)
+
+    def head(self, repo, ref="HEAD"):
+        return self.git(repo, "rev-parse", ref)
+
+    def commit(self, tree, name="feature.txt", text="feature\n"):
+        (tree / name).write_text(text, encoding="utf-8")
+        self.git(tree, "add", "--", name)
+        self.git(tree, "commit", "-m", f"add {name}")
+        return self.head(tree)
+
+    def init(self, *entries, task_id=TASK_ID, cwd=None):
+        args = ["init", "--id", task_id]
+        for entry in entries or tuple(f"{a}={p}" for a, p in self.repos.items()):
+            args.extend(["--repo", entry])
+        return self.cli(*args, cwd=cwd)
+
+    def branch(self, alias, name="smoke", task_id=TASK_ID):
+        return f"worktree/{task_id}/{alias}/{name}"
+
+    def create_args(self, name, base="dev"):
+        return [
+            "create", "--workspace-name", name, "--base-ref", base,
+            "--goal", "Implement a task", "--acceptance", "Behavior verified",
+        ]
+
+    def create(self, alias, name="smoke", *, base="dev", cwd=None):
+        self.ok(self.cli(*self.create_args(name, base), "--repo", alias, cwd=cwd))
+        return (cwd or self.task) / "work" / alias / name
+
+    def integrate(self, alias, head, *, target=None):
+        return self.cli(
+            "integrate", "--repo", alias, "--workspace-name", "smoke", "--target", "dev",
+            "--expected-target", target or self.bases[alias], "--expected-head", head,
+        )
+
+    def release_plan(self, alias, *, merged=False):
+        args = ["release", "--repo", alias, "--workspace-name", "smoke"]
+        if merged:
+            args.extend(["--merged-into", "dev"])
+        output = self.ok(self.cli(*args))
+        confirmation = shlex.split(output.splitlines()[-1])
+        self.assertIn("--confirm", confirmation)
+        return confirmation[1:], output
+
+    def archive(self, alias, notes):
+        archives = list((self.task / "archives" / alias).glob("*-smoke"))
+        self.assertEqual(1, len(archives), archives)
+        archive = archives[0]
+        self.assertIsInstance(json.loads((archive / "archive.json").read_text(encoding="utf-8")), dict)
+        self.assertEqual(notes, (archive / "records/NOTES.md").read_bytes())
+        self.assertFalse((archive / "records/worktree").exists())
+        return archive
+
+    def test_init_appends_without_overwriting_registrations(self):
+        # Reinitialization adds repositories without changing existing bindings.
+        first = f"api={self.repos['api']}"
+        second = f"web=../{self.repos['web'].name}"
+        self.ok(self.init(first))
+        for _ in range(2):
+            self.ok(self.init(first, second))
+        config = self.task / ".git-workspace.json"
+        metadata = json.loads(config.read_text(encoding="utf-8"))
+        self.assertEqual(TASK_ID, metadata["id"])
+        self.assertEqual(self.repos, {
+            alias: (self.task / path).resolve() for alias, path in metadata["repos"].items()
+        })
+        self.refused(self.init(f"api={self.repos['web']}"))
+        self.refused(self.init(first, task_id="different"))
+        self.assertEqual(metadata, json.loads(config.read_text(encoding="utf-8")))
+        self.assertFalse((self.task / ".git").exists())
+
+    def test_aggregate_list_and_local_workspace_tree(self):
+        # Same-name workspaces stay distinct and only the actual child inherits context.
+        self.ok(self.init())
+        exclusions = {a: (p / ".git/info/exclude").read_bytes() for a, p in self.repos.items()}
+        api = self.create("api")
+        web = self.create("web")
+        child = self.create("api", "child", base=self.branch("api"))
+        for alias, workspace in (("api", api), ("web", web)):
+            tree = workspace / "worktree"
+            self.assertTrue((workspace / "NOTES.md").is_file())
+            self.assertEqual(self.branch(alias), self.git(tree, "branch", "--show-current"))
+            self.assertEqual(self.bases[alias], self.head(tree))
+            self.assertIn(f"{alias} base", (tree / "README.md").read_text(encoding="utf-8"))
+            self.assertIn(str(tree), self.ok(self.cli("status", cwd=tree)))
+            self.assertIn(str(tree), self.ok(self.cli(
+                "status", "--repo", alias, "--workspace-name", "smoke"
+            )))
+            repo = self.repos[alias]
+            self.assertEqual("", self.git(repo, "status", "--porcelain"))
+            self.assertEqual(self.bases[alias], self.head(repo))
+            self.assertFalse((repo / ".workspace").exists())
+            self.assertEqual(exclusions[alias], (repo / ".git/info/exclude").read_bytes())
+        notes = (child / "NOTES.md").read_text(encoding="utf-8")
+        parent_notes = re.escape(str(api / "NOTES.md"))
+        self.assertRegex(notes, rf"Shared context:[^\n]*(?:\.\./smoke/NOTES\.md|{parent_notes})")
+        listing = self.ok(self.cli("list"))
+        for workspace in (api, web, child):
+            self.assertIn(str(workspace / "worktree"), listing)
+        api_list = self.ok(self.cli("list", "--repo", "api"))
+        entries = re.findall(r"^([ \t]*)Workspace: (smoke|child)[ \t]*$", api_list, re.M)
+        self.assertEqual(["smoke", "child"], [name for _, name in entries])
+        self.assertGreater(len(entries[1][0]), len(entries[0][0]))
+        web_list = self.ok(self.cli("list", "--repo", "web"))
+        self.assertIn(str(web / "worktree"), web_list)
+        self.assertNotIn(str(api / "worktree"), web_list)
+        self.assertNotIn(str(child / "worktree"), web_list)
+        self.assertNotIn(str(web / "worktree"), api_list)
+
+    def test_bad_repo_selection_never_falls_back_to_a_registered_repo(self):
+        # Missing or unknown selection must not act on a same-name workspace by accident.
+        self.ok(self.init())
+        api = self.create("api")
+        self.create("web")
+        api_head = self.commit(api / "worktree")
+        self.refused(self.cli("list", "--repo", "missing"))
+        for selector in ([], ["--repo", "missing"]):
+            for args in (
+                self.create_args("accidental"),
+                ["status", "--workspace-name", "smoke"],
+                ["release", "--workspace-name", "smoke"],
+                ["integrate", "--workspace-name", "smoke", "--target", "dev",
+                 "--expected-target", self.bases["api"], "--expected-head", api_head],
+            ):
+                with self.subTest(command=args[0], selector=selector):
+                    self.refused(self.cli(*args, *selector))
+        for alias, repo in self.repos.items():
+            self.assertEqual(self.bases[alias], self.head(repo))
+            self.assertEqual("", self.git(repo, "branch", "--list", self.branch(alias, "accidental")))
+            self.assertTrue((self.task / "work" / alias / "smoke/NOTES.md").is_file())
+            self.assertFalse((self.task / "work" / alias / "accidental").exists())
+
+    def test_repos_can_integrate_and_release_independently(self):
+        # One repository can integrate and archive while its peer has unsaved work.
+        self.ok(self.init())
+        api = self.create("api")
+        web = self.create("web")
+        api_head = self.commit(api / "worktree")
+        draft = web / "worktree/draft.txt"
+        draft.write_text("unsaved", encoding="utf-8")
+        self.ok(self.integrate("api", api_head))
+        self.assertEqual(api_head, self.head(self.repos["api"]))
+        self.assertEqual("feature\n", (self.repos["api"] / "feature.txt").read_text(encoding="utf-8"))
+        self.assertEqual(self.bases["web"], self.head(self.repos["web"]))
+        self.refused(self.cli("release", "--repo", "web", "--workspace-name", "smoke"))
+        self.assertEqual("unsaved", draft.read_text(encoding="utf-8"))
+        build = api / "worktree/build"
+        build.mkdir()
+        (build / "output").touch()
+        (api / ".report").write_bytes(b"verified\0")
+        api_notes = (api / "NOTES.md").read_bytes()
+        confirm, plan = self.release_plan("api", merged=True)
+        self.assertIn("build/", plan)
+        self.ok(self.cli(*confirm))
+        self.assertFalse(api.exists())
+        self.assertEqual("", self.git(self.repos["api"], "branch", "--list", self.branch("api")))
+        self.assertEqual(b"verified\0", (self.archive("api", api_notes) / "records/.report").read_bytes())
+        web_head = self.commit(web / "worktree", "draft.txt", "finished\n")
+        web_notes = (web / "NOTES.md").read_bytes()
+        confirm, _ = self.release_plan("web")
+        self.ok(self.cli(*confirm))
+        self.assertFalse(web.exists())
+        self.archive("web", web_notes)
+        self.assertEqual(web_head, self.head(self.repos["web"], self.branch("web")))
+        self.assertEqual(self.bases["web"], self.head(self.repos["web"]))
+
+    def test_writes_require_clean_and_current_confirmation(self):
+        # Dirty worktrees and stale integration or release confirmations preserve the sources.
+        self.ok(self.init())
+        workspace = self.create("api")
+        tree = workspace / "worktree"
+        repo = self.repos["api"]
+        head = self.commit(tree)
+        draft = tree / "draft.txt"
+        draft.write_text("draft", encoding="utf-8")
+        self.refused(self.integrate("api", head))
+        self.assertEqual("draft", draft.read_text(encoding="utf-8"))
+        draft.unlink()
+        self.refused(self.integrate("api", self.bases["api"]))
+        self.assertEqual(self.bases["api"], self.head(repo))
+        target = self.commit(repo, "target.txt")
+        self.git(tree, "merge", "--no-edit", "dev")
+        head = self.head(tree)
+        self.refused(self.integrate("api", head))
+        self.assertEqual(target, self.head(repo))
+        self.ok(self.integrate("api", head, target=target))
+        confirm, _ = self.release_plan("api", merged=True)
+        (workspace / "new-report").write_bytes(b"new verification")
+        self.refused(self.cli(*confirm))
+        self.assertEqual(b"new verification", (workspace / "new-report").read_bytes())
+        self.assertEqual(head, self.head(tree))
+        self.assertFalse(any((self.task / "archives/api").glob("*-smoke")))
+
+    def test_two_task_roots_using_one_repo_do_not_share_operations(self):
+        # A release confirmation from one task must not apply to a sibling task.
+        self.ok(self.init(f"api={self.repos['api']}"))
+        other = self.root / "another task"
+        other.mkdir()
+        self.ok(self.init(f"api={self.repos['api']}", task_id="other", cwd=other))
+        first = self.create("api")
+        second = self.create("api", cwd=other)
+        repo = self.repos["api"]
+        other_branch = self.branch("api", task_id="other")
+        self.assertEqual(other_branch, self.git(second / "worktree", "branch", "--show-current"))
+        self.assertNotIn(str(second / "worktree"), self.ok(self.cli("list")))
+        self.assertNotIn(str(first / "worktree"), self.ok(self.cli("list", cwd=other)))
+        confirm, _ = self.release_plan("api")
+        self.refused(self.cli(*confirm, cwd=other))
+        self.assertEqual(self.bases["api"], self.head(second / "worktree"))
+        self.ok(self.cli(*confirm))
+        self.assertFalse(first.exists())
+        self.assertTrue((second / "NOTES.md").is_file())
+        self.assertEqual(self.bases["api"], self.head(repo, other_branch))
+        self.ok(self.cli("status", cwd=second / "worktree"))
+
+    def test_release_rejects_alias_directory_replaced_by_symlink(self):
+        # A valid release plan must not follow a replaced path into another workspace.
+        self.ok(self.init())
+        intended = self.create("api")
+        unrelated = self.create("web")
+        notes = (unrelated / "NOTES.md").read_bytes()
+        confirm, _ = self.release_plan("api")
+        original = self.root / "displaced-api-workspaces"
+        intended.parent.rename(original)
+        intended.parent.symlink_to(unrelated.parent, target_is_directory=True)
+        self.refused(self.cli(*confirm))
+        self.assertTrue(intended.parent.is_symlink())
+        self.assertTrue((original / "smoke/NOTES.md").is_file())
+        self.assertEqual(notes, (unrelated / "NOTES.md").read_bytes())
+        self.assertEqual(self.bases["web"], self.head(unrelated / "worktree"))
+        self.assertEqual(self.bases["api"], self.head(self.repos["api"], self.branch("api")))
+        self.assertFalse(any((self.task / "archives/api").glob("*-smoke")))
+
+
+if __name__ == "__main__":
+    unittest.main()
