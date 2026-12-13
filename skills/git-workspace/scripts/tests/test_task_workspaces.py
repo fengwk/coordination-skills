@@ -15,7 +15,7 @@ CLI = Path(__file__).resolve().parents[1] / "git-workspace-cli"
 TASK_ID = "delivery"
 
 
-class TaskWorkspaceTests(unittest.TestCase):
+class WorkspaceFixture(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -119,6 +119,8 @@ class TaskWorkspaceTests(unittest.TestCase):
         self.assertFalse((archive / "records/worktree").exists())
         return archive
 
+
+class TaskWorkspaceTests(WorkspaceFixture):
     def test_init_appends_without_overwriting_registrations(self):
         # Reinitialization adds repositories without changing existing bindings.
         first = f"api={self.repos['api']}"
@@ -371,7 +373,8 @@ class TaskWorkspaceTests(unittest.TestCase):
         self.assertEqual({"api": str(self.repos["api"])}, meta["repos"])
         created = self.payload(*self.create_args("smoke"), "--repo", "api")
         tree = self.task / "work/api/smoke/worktree"
-        self.assertIn(str(tree), json.dumps(created, ensure_ascii=False))
+        self.assertEqual(str(tree), created["worktree"])
+        self.assertEqual("api", created["repo"])
         head = self.commit(tree)
         plan = self.payload("integrate", "--plan", "--target", "dev", cwd=tree)
         self.assertEqual(str(self.task), plan["cwd"])
@@ -390,6 +393,20 @@ class TaskWorkspaceTests(unittest.TestCase):
         self.assertTrue(released["ok"])
         self.assertFalse(tree.exists())
         self.assertTrue((Path(released["archive"]) / "records/NOTES.md").is_file())
+
+    def test_previews_do_not_refresh_indexes(self):
+        # Stale timestamps must not cause read-only preflight to write either checkout's index.
+        self.ok(self.init())
+        tree = self.create("api") / "worktree"
+        indexes = {}
+        for checkout in (tree, self.repos["api"]):
+            index = checkout / self.git(checkout, "rev-parse", "--git-path", "index")
+            indexes[index] = index.read_bytes(), index.stat().st_mtime_ns
+            os.utime(checkout / "README.md", (1, 1))
+        self.payload("integrate", "--plan", "--target", "dev", cwd=tree)
+        self.payload("release", cwd=tree)
+        for index, before in indexes.items():
+            self.assertEqual(before, (index.read_bytes(), index.stat().st_mtime_ns))
 
     def test_integration_plan_refuses_dirty_trees_and_stale_replay(self):
         # Both forms of integrate must share the same ancestry and checkout checks.

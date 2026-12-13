@@ -5,24 +5,12 @@ import os
 import shlex
 import subprocess
 import tempfile
-import unittest
 from pathlib import Path
 
-import test_task_workspaces
+from test_task_workspaces import WorkspaceFixture
 
 
-class ReviewTests(unittest.TestCase):
-    # Reuse the isolated Git environment and CLI helpers without inheriting other tests.
-    run_command = test_task_workspaces.TaskWorkspaceTests.run_command
-    ok = test_task_workspaces.TaskWorkspaceTests.ok
-    refused = test_task_workspaces.TaskWorkspaceTests.refused
-    git = test_task_workspaces.TaskWorkspaceTests.git
-    cli = test_task_workspaces.TaskWorkspaceTests.cli
-    head = test_task_workspaces.TaskWorkspaceTests.head
-    commit = test_task_workspaces.TaskWorkspaceTests.commit
-    init = test_task_workspaces.TaskWorkspaceTests.init
-    create_args = test_task_workspaces.TaskWorkspaceTests.create_args
-
+class ReviewTests(WorkspaceFixture):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -116,17 +104,22 @@ class ReviewTests(unittest.TestCase):
                     self.assertEqual(1, len(notes))
 
     def test_feature_checkout_without_upstream_has_clean_evidence(self):
+        # Keep the same repository selector as list/status; omit empty patches from text.
         self.ok(self.init())
         self.ok(self.cli(*self.create_args("smoke", self.base), "--repo", "api"))
         options = ("--repo", "api", "--workspace-name", "smoke")
         result = json.loads(self.ok(self.cli("review", *options, "--json")))
+        self.assertEqual("api", result["repo"])
+        self.assertEqual(str(self.repo), result["repository"])
         self.assertEqual(self.base, result["head"])
         self.assertEqual(self.base, result["base"])
         self.assertIsNone(result["upstream"])
         self.assertEqual([], result["untracked"])
         for layer in ("committed", "staged", "unstaged"):
             self.assertEqual([], result[layer]["files"])
-        self.assertIn("No changes", self.ok(self.cli("review", *options)))
+        text = self.ok(self.cli("review", *options))
+        self.assertIn("No changes", text)
+        self.assertNotIn("Full diff:", text)
 
     def test_missing_baseline_or_checkout_is_a_hard_error(self):
         # Neither the current upstream nor NOTES.md can substitute for the recorded SHA.

@@ -26,6 +26,15 @@ class CliError(Exception):
     """An actionable failure; do not continue with destructive operations."""
 
 
+CLI_ERRORS = (CliError, OSError, UnicodeError, subprocess.CalledProcessError)
+
+
+def error_message(exc: Exception) -> str:
+    if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+        return exc.stderr.strip() or str(exc)
+    return str(exc)
+
+
 class Parser(argparse.ArgumentParser):
     def error(self, message):
         # Keep malformed requests on the same output channel as runtime failures.
@@ -47,6 +56,7 @@ def git(root: Path, *args: str, check: bool = True, input: str | None = None):
         cwd=root,
         input=input,
         text=True,
+        errors="surrogateescape",  # Git's NUL-delimited file names need not be UTF-8.
         capture_output=True,
         check=check,
     )
@@ -223,13 +233,13 @@ class Workspace:
         return self.layout.branch_prefix + self.name
 
 
-def workspace(location: Location, name: str | None) -> Workspace:
-    if name is None:
-        try:
-            name = Path.cwd().relative_to(location.directory).parts[0]
-        except (ValueError, IndexError) as exc:
-            raise CliError("--workspace-name is required outside a workspace.") from exc
-    return Workspace(location, name)
+def workspace_name(location: Location, name: str | None) -> str:
+    if name is not None:
+        return name
+    try:
+        return Path.cwd().relative_to(location.directory).parts[0]
+    except (ValueError, IndexError) as exc:
+        raise CliError("--workspace-name is required outside a workspace.") from exc
 
 
 def ref_commit(root: Path, ref: str) -> str:
@@ -277,18 +287,34 @@ OPERATION_MARKERS = (
 )
 
 
-def require_idle(tree: Path) -> None:
-    for name in OPERATION_MARKERS:
-        path = Path(git(tree, "rev-parse", "--git-path", name).stdout.strip())
-        if (tree / path).exists():
-            raise CliError(f"Git operation in progress ({name}): {tree}")
+def checkout_operations(tree: Path, expected_common: Path) -> list[str]:
+    """Verify checkout identity before trusting its Git operation markers."""
+    queries = [("--show-toplevel",), ("--git-common-dir",)]
+    queries += [("--git-path", marker) for marker in OPERATION_MARKERS]
+    result = git(tree, "rev-parse", *(arg for query in queries for arg in query))
+    paths = result.stdout[:-1].split("\n")
+    if len(paths) != len(queries):
+        # rev-parse has no NUL framing for paths; fall back for literal newlines.
+        paths = [git(tree, "rev-parse", *query).stdout[:-1] for query in queries]
+    top, common, *markers = paths
+    if Path(top).resolve() != tree or (tree / common).resolve() != expected_common:
+        raise CliError(f"Worktree belongs to a different repository: {tree}")
+    return [f"Git operation in progress ({name}): {tree}"
+            for name, path in zip(OPERATION_MARKERS, markers) if (tree / path).exists()]
 
 
-def dirty(tree: Path, *, read_only: bool = False) -> bool:
+def require_idle_checkout(repo: Path, tree: Path) -> None:
+    problems = checkout_operations(tree, common_dir(repo))
+    if problems:
+        raise CliError(problems[0])
+
+
+def dirty(tree: Path) -> bool:
     return bool(
         git(
             tree,
-            *(["--no-optional-locks"] if read_only else []),
+            "--no-optional-locks",
+            "-c", "core.fsmonitor=false",
             "status",
             "--porcelain=v1",
             "-z",
@@ -296,12 +322,6 @@ def dirty(tree: Path, *, read_only: bool = False) -> bool:
             "--ignore-submodules=none",
         ).stdout
     )
-
-
-def require_checkout(repo: Path, tree: Path) -> None:
-    actual = Path(git(tree, "rev-parse", "--show-toplevel").stdout[:-1]).resolve()
-    if actual != tree or common_dir(tree) != common_dir(repo):
-        raise CliError(f"Worktree belongs to a different repository: {tree}")
 
 
 def inspect(ws: Workspace, *, clean: bool = False, require_tree: bool = False) -> str:
@@ -318,8 +338,7 @@ def inspect(ws: Workspace, *, clean: bool = False, require_tree: bool = False) -
             raise CliError(f"Not a registered Git worktree: {ws.tree}")
         if entries[0].get("branch") != f"refs/heads/{ws.branch}":
             raise CliError(f"worktree branch must be '{ws.branch}'.")
-        require_checkout(ws.repo, ws.tree)
-        require_idle(ws.tree)
+        require_idle_checkout(ws.repo, ws.tree)
         if clean and dirty(ws.tree):
             raise CliError(f"worktree has uncommitted changes: {ws.tree}")
     elif require_tree or registered is not None or ws.layout.task_root is not None:
@@ -383,22 +402,28 @@ def local_branch_name(root: Path, ref: str) -> str | None:
 
 def base_relation(root: Path, head: str, upstream_head: str) -> tuple[int, int]:
     # Compare the captured commits, not a short ref name or the recorded starting point.
+    if head == upstream_head:
+        return 0, 0
     ahead, behind = git(
         root, "rev-list", "--left-right", "--count", f"{head}...{upstream_head}"
     ).stdout.split()
     return int(ahead), int(behind)
 
 
-def relation_text(item: dict) -> str:
+def relation_text(item: dict, *, nested: bool = False) -> str:
     upstream = item["upstream"]
     if not upstream:
         return "Upstream: unresolved" if item["upstream_configured"] else "Upstream: none configured"
     ahead, behind = item["ahead"], item["behind"]
     if ahead is None:
         return f"Upstream: {upstream}; comparison unavailable"
-    text = f"Upstream: {upstream}; ahead {ahead}, behind {behind}"
+    # In the compact tree, indentation already identifies the upstream workspace.
+    prefix = "" if nested else f"Upstream: {upstream}; "
+    if item["head"] == item["base"] and ahead == behind == 0:
+        return prefix + "at base"
+    text = f"{prefix}ahead {ahead}, behind {behind}"
     if item["head"] == item["base"]:
-        return text + "; no commits yet"
+        return text + "; at base"
     if ahead == 0 and item["base"]:
         return text + "; merged"
     return text
@@ -414,7 +439,7 @@ class CreatePlan:
 
 def prepare_create(location: Location, args) -> CreatePlan:
     root = location.repo
-    ws = workspace(location, args.workspace_name)
+    ws = Workspace(location, args.workspace_name)
     for name in ("goal", "acceptance"):
         values = [args.goal] if name == "goal" else args.acceptance
         if any(not value.strip() for value in values):
@@ -453,13 +478,13 @@ def create_workspace(plan: CreatePlan, args) -> None:
         write_records(ws, args, plan.base, plan.shared)
     except (OSError, subprocess.CalledProcessError) as exc:
         raise CliError(
-            f"Creation incomplete; inspect the preserved workspace: {ws.root}\n{exc}"
+            f"Creation incomplete; inspect the preserved workspace: {ws.root}\n{error_message(exc)}"
         ) from exc
 
 
 def created_fields(plan: CreatePlan) -> dict:
     ws = plan.ws
-    return dict(name=ws.name, branch=ws.branch, base=plan.base,
+    return dict(repo=ws.layout.alias, name=ws.name, branch=ws.branch, base=plan.base,
                 notes=str(ws.root / "NOTES.md"), worktree=str(ws.tree))
 
 
@@ -509,12 +534,6 @@ def batch_item(item) -> argparse.Namespace:
     )
 
 
-def create_error(exc: Exception) -> str:
-    if isinstance(exc, subprocess.CalledProcessError):
-        return (exc.stderr or "").strip() or str(exc)
-    return str(exc)
-
-
 def cmd_batch(location: Location, args) -> int:
     items = []
     names = set()
@@ -529,10 +548,7 @@ def cmd_batch(location: Location, args) -> int:
             raise CliError(f"Batch item {index}: {exc}") from exc
 
     # Git rejects a branch if a parent or child ref already occupies its namespace.
-    try:
-        branches = git(location.repo, "for-each-ref", "--format=%(refname)", "refs/heads").stdout.splitlines()
-    except (OSError, subprocess.CalledProcessError) as exc:
-        raise CliError(create_error(exc)) from exc
+    branches = git(location.repo, "for-each-ref", "--format=%(refname)", "refs/heads").stdout.splitlines()
     plans = []
     for index, spec in enumerate(items, 1):
         try:
@@ -542,8 +558,8 @@ def cmd_batch(location: Location, args) -> int:
                 if ref.startswith(branch + "/") or branch.startswith(ref + "/"):
                     raise CliError(f"Branch {plan.ws.branch} conflicts with {branch}.")
             plans.append((plan, spec))
-        except (CliError, OSError, subprocess.CalledProcessError) as exc:
-            raise CliError(f"Batch item {index} ({spec.workspace_name}): {create_error(exc)}") from exc
+        except CLI_ERRORS as exc:
+            raise CliError(f"Batch item {index} ({spec.workspace_name}): {error_message(exc)}") from exc
 
     # Every base is pinned before the first mutation, including before any Git hook runs.
     created = []
@@ -552,8 +568,8 @@ def cmd_batch(location: Location, args) -> int:
     for index, (plan, spec) in enumerate(plans):
         try:
             create_workspace(plan, spec)
-        except (CliError, OSError, subprocess.CalledProcessError) as exc:
-            failed = dict(name=plan.ws.name, error=create_error(exc))
+        except CLI_ERRORS as exc:
+            failed = dict(name=plan.ws.name, error=error_message(exc))
             not_attempted = [remaining.ws.name for remaining, _ in plans[index + 1:]]
             break
         created.append(created_fields(plan))
@@ -564,26 +580,6 @@ def cmd_batch(location: Location, args) -> int:
         lines.append("Not attempted: " + (", ".join(not_attempted) or "(none)"))
     return emit(args, "\n\n".join(lines), code=1 if failed else 0,
                 created=created, failed=failed, not_attempted=not_attempted)
-
-
-READ_ERRORS = (CliError, OSError, subprocess.CalledProcessError)
-
-
-def read_error(exc: Exception) -> str:
-    if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
-        return exc.stderr.strip()
-    return str(exc)
-
-
-def checkout_paths(tree: Path) -> list[str]:
-    queries = [("--show-toplevel",), ("--git-common-dir",)]
-    queries += [("--git-path", marker) for marker in OPERATION_MARKERS]
-    result = git(tree, "rev-parse", *(arg for query in queries for arg in query))
-    paths = result.stdout[:-1].split("\n")
-    if len(paths) != len(queries):
-        # rev-parse has no NUL framing for paths; fall back for literal newlines.
-        paths = [git(tree, "rev-parse", *query).stdout[:-1] for query in queries]
-    return paths
 
 
 class WorkspaceReads:
@@ -668,16 +664,16 @@ class WorkspaceReads:
         elif upstream_ref and head:
             try:
                 item["ahead"], item["behind"] = base_relation(loc.repo, head, self.refs[upstream_ref][0])
-            except READ_ERRORS as exc:
-                problems.append(read_error(exc))
+            except CLI_ERRORS as exc:
+                problems.append(error_message(exc))
         elif item["upstream_configured"] and not upstream_ref:
             problems.append("Configured upstream could not be resolved")
         try:
             ws = Workspace(loc, name)
             if not ws.root.is_dir():
                 raise CliError(f"Workspace root is missing: {ws.root}")
-        except READ_ERRORS as exc:
-            problems.append(read_error(exc))
+        except CLI_ERRORS as exc:
+            problems.append(error_message(exc))
             return item
         notes = ws.root / "NOTES.md"
         try:
@@ -685,12 +681,12 @@ class WorkspaceReads:
             item["notes"] = str(notes)
         except FileNotFoundError:
             problems.append(f"Workspace notes are missing: {notes}")
-        except READ_ERRORS as exc:
-            problems.append(read_error(exc))
+        except CLI_ERRORS as exc:
+            problems.append(error_message(exc))
         try:
             self.checkout(ws, ref, item)
-        except READ_ERRORS as exc:
-            problems.append(read_error(exc))
+        except CLI_ERRORS as exc:
+            problems.append(error_message(exc))
         return item
 
     def checkout(self, ws: Workspace, ref: str, item: dict) -> None:
@@ -708,18 +704,13 @@ class WorkspaceReads:
             return
         if not entry:
             raise CliError(f"Not a registered Git worktree: {ws.tree}")
-        top, common, *paths = checkout_paths(ws.tree)
-        if Path(top).resolve() != ws.tree or (ws.tree / common).resolve() != self.common:
-            raise CliError(f"Worktree belongs to a different repository: {ws.tree}")
-        for marker, path in zip(OPERATION_MARKERS, paths):
-            if (ws.tree / path).exists():
-                item["problems"].append(f"Git operation in progress ({marker}): {ws.tree}")
+        item["problems"].extend(checkout_operations(ws.tree, self.common))
         if entry.get("branch") != ref:
             raise CliError(f"worktree branch must be '{ws.branch}'.")
         if item["head"] is not None and entry.get("HEAD") != item["head"]:
             raise CliError(f"Worktree HEAD changed during inspection: {ws.tree}")
         item.update(worktree=str(ws.tree), worktree_state="present")
-        item["dirty"] = dirty(ws.tree, read_only=True)
+        item["dirty"] = dirty(ws.tree)
 
 
 def checkout_text(item: dict) -> str:
@@ -749,22 +740,14 @@ def show_status(item: dict) -> str:
 
 
 def cmd_status(location: Location, args) -> int:
-    name = args.workspace_name
-    if name is None:
-        try:
-            name = Path.cwd().relative_to(location.directory).parts[0]
-        except (ValueError, IndexError) as exc:
-            raise CliError("--workspace-name is required outside a workspace.") from exc
+    name = workspace_name(location, args.workspace_name)
     validate_name(name)
     root = location.directory / name
-    try:
-        location.check_layout()
-        reads = WorkspaceReads(location)
-        if not os.path.lexists(root) and root / "worktree" not in reads.by_path:
-            raise CliError(f"Workspace root is missing: {root}")
-        reads.load_metadata([name])
-    except (OSError, subprocess.CalledProcessError) as exc:
-        raise CliError(read_error(exc)) from exc
+    location.check_layout()
+    reads = WorkspaceReads(location)
+    if not os.path.lexists(root) and root / "worktree" not in reads.by_path:
+        raise CliError(f"Workspace root is missing: {root}")
+    reads.load_metadata([name])
     item = reads.describe(name)
     return emit(args, show_status(item), code=int(bool(item["problems"])), workspace=item)
 
@@ -803,7 +786,7 @@ def list_repository(location: Location) -> tuple[list[str], list[dict], list[dic
             branch = branch if branch.isprintable() else repr(branch)
             line = (
                 f"{'  ' * depth}Workspace: {label} ({branch}) "
-                f"{(item['head'] or 'unknown')[:12]} {checkout_text(item)} | {relation_text(item)}"
+                f"{(item['head'] or 'unknown')[:12]} {checkout_text(item)} | {relation_text(item, nested=depth > 0)}"
             )
             if item["problems"]:
                 root = str(location.directory / name)
@@ -815,15 +798,11 @@ def list_repository(location: Location) -> tuple[list[str], list[dict], list[dic
             lines.append(line)
             workspaces.append(item)
             pending.extend((child, depth + 1) for child in reversed(children.get(ref, [])))
-    lines.append("See status for details.")
     return lines, workspaces, errors
 
 
 def cmd_list(location: Location, args) -> int:
-    try:
-        lines, workspaces, errors = list_repository(location)
-    except (OSError, subprocess.CalledProcessError) as exc:
-        raise CliError(read_error(exc)) from exc
+    lines, workspaces, errors = list_repository(location)
     return emit(args, "\n".join(lines), code=int(bool(errors)), workspaces=workspaces, errors=errors)
 
 
@@ -833,8 +812,8 @@ def list_all(cwd: Path, task_id: str, repos: dict, args) -> int:
         try:
             location = task_location(cwd, task_id, repos, alias)
             repo_lines, repo_items, repo_errors = list_repository(location)
-        except READ_ERRORS as exc:
-            detail = read_error(exc)
+        except CLI_ERRORS as exc:
+            detail = error_message(exc)
             lines.extend([f"Repository: {alias}", f"Needs inspection: {detail}"])
             errors.append(dict(repo=alias, name=None, message=detail))
         else:
@@ -856,7 +835,7 @@ def replay_command(ws: Workspace, args, *options: str) -> list[str]:
 
 def cmd_integrate(location: Location, args) -> int:
     root = location.repo
-    ws = workspace(location, args.workspace_name)
+    ws = Workspace(location, workspace_name(location, args.workspace_name))
     if args.target == ws.branch:
         raise CliError("Target must differ from the workspace branch.")
     head = inspect(ws, clean=True, require_tree=True)
@@ -874,13 +853,12 @@ def cmd_integrate(location: Location, args) -> int:
         plain_directory(checked_out)
         if not checked_out.is_dir():
             raise CliError(f"Target worktree is missing: {checked_out}")
-        require_checkout(root, checked_out)
+        require_idle_checkout(root, checked_out)
         if (
             git(checked_out, "symbolic-ref", "HEAD").stdout.strip()
             != f"refs/heads/{args.target}"
         ):
             raise CliError("Target checkout changed; inspect before retrying.")
-        require_idle(checked_out)
         if dirty(checked_out):
             raise CliError(f"Target worktree has uncommitted changes: {checked_out}")
     if args.plan:
@@ -989,28 +967,24 @@ def review_layer(tree: Path, *selection: str) -> tuple[dict, dict]:
 
 
 def cmd_review(location: Location, args) -> int:
-    ws = workspace(location, args.workspace_name)
-    try:
-        head = inspect(ws, require_tree=True)
-        base = review_base(ws)
-        upstream = review_git(ws.repo, "for-each-ref", "--format=%(upstream:short)",
-                              f"refs/heads/{ws.branch}").stdout
-        upstream = os.fsdecode(upstream.rstrip(b"\n"))
-        if review_git(ws.tree, "ls-files", "--unmerged", "-z").stdout:
-            raise CliError(f"Worktree has unmerged index entries: {ws.tree}")
-        layers, checks = {}, {}
-        for layer, selection in (("committed", (base, head)), ("staged", ("--cached", head)),
-                                 ("unstaged", ())):
-            layers[layer], checks[layer] = review_layer(ws.tree, *selection)
-        commits = review_git(ws.repo, "rev-list", f"{base}..{head}").stdout.decode("ascii").splitlines()
-        layers["committed"]["commits"] = commits
-        paths = review_git(ws.tree, "ls-files", "--others", "--exclude-standard", "-z").stdout
-        untracked = [os.fsdecode(path) for path in paths.split(b"\0")[:-1]]
-        if inspect(ws, require_tree=True) != head or review_base(ws) != base:
-            raise CliError("Workspace HEAD or recorded baseline changed during review; retry when idle.")
-    except (OSError, subprocess.CalledProcessError) as exc:
-        detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) else str(exc)
-        raise CliError(detail or str(exc)) from exc
+    ws = Workspace(location, workspace_name(location, args.workspace_name))
+    head = inspect(ws, require_tree=True)
+    base = review_base(ws)
+    upstream = review_git(ws.repo, "for-each-ref", "--format=%(upstream:short)",
+                          f"refs/heads/{ws.branch}").stdout
+    upstream = os.fsdecode(upstream.rstrip(b"\n"))
+    if review_git(ws.tree, "ls-files", "--unmerged", "-z").stdout:
+        raise CliError(f"Worktree has unmerged index entries: {ws.tree}")
+    layers, checks = {}, {}
+    for layer, selection in (("committed", (base, head)), ("staged", ("--cached", head)),
+                             ("unstaged", ())):
+        layers[layer], checks[layer] = review_layer(ws.tree, *selection)
+    commits = review_git(ws.repo, "rev-list", f"{base}..{head}").stdout.decode("ascii").splitlines()
+    layers["committed"]["commits"] = commits
+    paths = review_git(ws.tree, "ls-files", "--others", "--exclude-standard", "-z").stdout
+    untracked = [os.fsdecode(path) for path in paths.split(b"\0")[:-1]]
+    if inspect(ws, require_tree=True) != head or review_base(ws) != base:
+        raise CliError("Workspace HEAD or recorded baseline changed during review; retry when idle.")
 
     notes = ws.root / "NOTES.md"
     lines = [f"Workspace: {ws.name}", f"Branch: {ws.branch}", f"Worktree: {str(ws.tree)!r}",
@@ -1027,11 +1001,12 @@ def cmd_review(location: Location, args) -> int:
         lines.append("  Diff check: " + ("passed" if check["ok"] else "findings"))
         for note in check["diagnostics"]:
             lines.append(f"    {note['path']!r}:{note['line']}: {note['message']}")
-        lines.append(f"  Full diff: {data['diff_command']}")
+        if data["files"]:
+            lines.append(f"  Full diff: {data['diff_command']}")
     lines.append(f"Untracked: {len(untracked)} path(s); inspect separately (contents not read).")
     lines.extend(f"  {path!r}" for path in untracked)
     code = int(any(not check["ok"] for check in checks.values()))
-    return emit(args, "\n".join(lines), code=code, repo=str(ws.repo), repo_alias=location.alias,
+    return emit(args, "\n".join(lines), code=code, repo=location.alias, repository=str(ws.repo),
                 name=ws.name, base=base, head=head, upstream=upstream or None, branch=ws.branch,
                 worktree=str(ws.tree), notes=str(notes), untracked=untracked, checks=checks, **layers)
 
@@ -1180,7 +1155,7 @@ def delete_merged_branch(ws: Workspace, snapshot: dict) -> None:
 
 
 def cmd_release(location: Location, args) -> int:
-    ws = workspace(location, args.workspace_name)
+    ws = Workspace(location, workspace_name(location, args.workspace_name))
     snapshot = release_snapshot(ws, args.merged_into)
     token = confirmation(snapshot)
     if args.confirm is None:
@@ -1416,7 +1391,8 @@ def linked_task(tree: Path) -> Location | None:
     ws = Workspace(location, name)
     if location.repo != primary or branch_worktree(location.repo, ws.branch) != tree:
         raise CliError(f"Not a registered task worktree on branch {ws.branch}: {tree}")
-    require_checkout(location.repo, tree)
+    # Verify ownership here; list/status can still report a busy checkout.
+    checkout_operations(tree, common_dir(location.repo))
     return location
 
 
@@ -1496,9 +1472,9 @@ def build_parser():
     parser = Parser(
         prog="git-workspace-cli",
         description="Create, inspect, review, fast-forward and safely release Git workspaces.",
-        epilog="Append --json to a command for one JSON result. No tests or pushes. "
-        "Exit status: 0 on success; 1 on incomplete results or review findings; "
-        "2 on error. Inspect reported state before retrying.",
+        epilog="Exit status: 0 on success; 1 on incomplete results or review findings; "
+        "2 on error. Inspect reported state before retrying. "
+        "Append --json to a command for one JSON result. No tests or pushes.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
     init = commands.add_parser("init", help="Initialize a non-Git task root or add repositories.")
@@ -1601,10 +1577,8 @@ def main(argv=None) -> int:
         if shutil.which("git") is None:
             raise CliError("Git is required; install it and ensure git is on PATH.")
         return run_command(args)
-    except (CliError, OSError, UnicodeError, subprocess.CalledProcessError) as exc:
-        detail = str(exc)
-        if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
-            detail = exc.stderr.strip()
+    except CLI_ERRORS as exc:
+        detail = error_message(exc)
         return emit(args, f"Error: {detail}", code=2, error=detail)
 
 

@@ -425,7 +425,12 @@ class WorkspaceTests(unittest.TestCase):
         parent, nested = [line for line in listing.splitlines() if line.lstrip().startswith("Workspace: ")]
         self.assertTrue(parent.startswith("Workspace: line ("), parent)
         self.assertTrue(nested.startswith("  Workspace: line.a ("), nested)
-        self.assertIn("Upstream: worktree/line; ahead 0, behind 0; no commits yet", nested)
+        self.assertTrue(nested.endswith("clean | at base"), nested)
+        self.assertNotIn("Upstream:", nested)
+        status = self.cli("status", "--workspace-name", "line.a", "--json")
+        self.ok(status)
+        item = json.loads(status.stdout)["workspace"]
+        self.assertEqual(("worktree/line", 0, 0), (item["upstream"], item["ahead"], item["behind"]))
         commit = self.commit(child / "worktree")
         self.assertIn("Upstream: worktree/line; ahead 1, behind 0", self.cli("status", "--workspace-name", "line.a").stdout)
         self.git("merge", "--ff-only", commit, cwd=self.repo / ".workspace/line/worktree")
@@ -997,10 +1002,11 @@ class WorkspaceTests(unittest.TestCase):
     def test_help_exposes_all_safety_parameters(self):
         # Help and skill must describe the same safety contract.
         for command, expected in (
-            ("integrate", ("--expected-target", "--expected-head", "--target")),
+            ("integrate", ("--expected-target", "--expected-head", "--target", "--plan")),
             ("release", ("--confirm", "--merged-into")),
-            ("create", ("--acceptance", "--context", "--boundary")),
-            ("", ("Exit status: 0 on success",)),
+            ("create", ("--acceptance", "--context", "--boundary", "--batch")),
+            ("review", ("--json", "--workspace-name", "--repo")),
+            ("", ("Exit status: 0 on success", "1 on incomplete results or review findings", "2 on error")),
         ):
             result = subprocess.run(
                 [str(CLI), *filter(None, [command]), "--help"],
@@ -1009,8 +1015,10 @@ class WorkspaceTests(unittest.TestCase):
                 check=False,
             )
             self.ok(result)
+            # argparse wraps the same help text differently at different terminal widths.
+            help_text = " ".join(result.stdout.split())
             for term in expected:
-                self.assertIn(term, result.stdout)
+                self.assertIn(term, help_text)
 
 
 if __name__ == "__main__":

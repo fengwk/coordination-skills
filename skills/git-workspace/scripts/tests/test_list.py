@@ -1,23 +1,22 @@
 """Read-only list and status regressions through the public launcher."""
 
 import json
-import unittest
+import os
 
-import test_task_workspaces as fixtures
+from test_task_workspaces import WorkspaceFixture
 
 
-class ListTests(unittest.TestCase):
-    setUp = fixtures.TaskWorkspaceTests.setUp
-    run_command = fixtures.TaskWorkspaceTests.run_command
-    ok = fixtures.TaskWorkspaceTests.ok
-    git = fixtures.TaskWorkspaceTests.git
-    cli = fixtures.TaskWorkspaceTests.cli
-    head = fixtures.TaskWorkspaceTests.head
-    commit = fixtures.TaskWorkspaceTests.commit
-    init = fixtures.TaskWorkspaceTests.init
-    branch = fixtures.TaskWorkspaceTests.branch
-    create_args = fixtures.TaskWorkspaceTests.create_args
-    create = fixtures.TaskWorkspaceTests.create
+class ListTests(WorkspaceFixture):
+    def test_non_utf8_filename_does_not_hide_other_workspaces(self):
+        # Git paths are bytes on POSIX; one untracked path must not break the entire list.
+        self.ok(self.init())
+        tree = self.create("api") / "worktree"
+        self.create("web")
+        (tree / os.fsdecode(b"draft-\xff")).touch()
+        report = json.loads(self.ok(self.cli("list", "--json")))
+        self.assertEqual({"api": True, "web": False}, {
+            item["repo"]: item["dirty"] for item in report["workspaces"]
+        })
 
     def test_stale_starting_point_reports_real_behind(self):
         # An untouched branch can still be behind its moving upstream.

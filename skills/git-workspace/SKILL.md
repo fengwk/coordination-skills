@@ -65,7 +65,7 @@ Use simple unique slugs for workspace names, IDs and aliases. `--base-ref` resol
 
 Keep shared facts once, in the parent's Context or a linked feature document. Keep code and build products in `worktree/`; keep handoff evidence that should be archived **beside** that directory. A cancellation is not a successful delivery.
 
-Use `list` for the tree and `status` for full revisions and paths. A slice can be behind its upstream even before its first commit. On resumption, reconcile notes with the checkout and active writers. Inside a registered checkout, omit the workspace name and repository selector for `status` or `review`.
+Use `list` for the tree and `status` for full revisions and paths. Indentation shows the upstream workspace. `at base` means HEAD is still at the recorded starting commit; it may already be behind the upstream. On resumption, reconcile notes with the checkout and active writers. Inside a registered checkout, omit the workspace name and repository selector for `status` or `review`.
 
 ## Collect review evidence
 
