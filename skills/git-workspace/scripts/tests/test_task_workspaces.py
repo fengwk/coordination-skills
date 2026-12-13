@@ -216,6 +216,34 @@ class TaskWorkspaceTests(unittest.TestCase):
         self.assertNotIn(str(child / "worktree"), web_list)
         self.assertNotIn(str(web / "worktree"), api_list)
 
+    def test_workspace_selection_cannot_be_ambiguous_or_redirected(self):
+        # Repeating an init-style option on a single-repository command is not last-wins.
+        self.ok(self.init())
+        self.refused(self.cli(*self.create_args("wrong"), "--repo", "api", "--repo", "web"))
+        tree = self.create("api") / "worktree"
+        self.refused(self.cli(*self.create_args("wrong"), "--repo", "web", cwd=tree))
+        for repo in self.repos.values():
+            self.assertEqual("", self.git(repo, "branch", "--list", "*/wrong"))
+
+    def test_missing_mapping_never_redirects_a_writer_to_repository_mode(self):
+        # Losing feature metadata must not create a second, unrelated repository workspace.
+        self.ok(self.init())
+        tree = self.create("api") / "worktree"
+        (self.task / ".git-workspace.json").unlink()
+        self.refused(self.cli(*self.create_args("wrong"), cwd=tree))
+        self.assertFalse((self.repos["api"] / ".workspace").exists())
+        self.assertEqual("", self.git(tree, "branch", "--list", "worktree/wrong"))
+
+    def test_removed_tree_cannot_authorize_removing_external_notes(self):
+        # An external directory alone is insufficient evidence for deleting its contents.
+        self.ok(self.init())
+        ws = self.create("api")
+        notes = (ws / "NOTES.md").read_bytes()
+        self.git(self.repos["api"], "worktree", "remove", str(ws / "worktree"))
+        self.refused(self.cli("release", "--repo", "api", "--workspace-name", "smoke"))
+        self.assertEqual(notes, (ws / "NOTES.md").read_bytes())
+        self.assertEqual(self.bases["api"], self.head(self.repos["api"], self.branch("api")))
+
     def test_bad_repo_selection_never_falls_back_to_a_registered_repo(self):
         # Missing or unknown selection must not act on a same-name workspace by accident.
         self.ok(self.init())

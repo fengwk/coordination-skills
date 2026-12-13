@@ -712,7 +712,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_branch_deletion_transaction_detects_changed_recovery_ref(self):
         # A non-cooperating target update must leave the source branch intact.
         root = self.create()
-        ws = module.Workspace(self.repo, "task")
+        ws = module.Workspace(module.Location(self.repo), "task")
         snapshot = module.release_snapshot(ws, "dev")
         self.git("worktree", "remove", str(root / "worktree"))
         self.commit(self.repo, "other.txt")
@@ -723,7 +723,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_branch_deletion_refuses_new_checkout_or_changed_source_tip(self):
         # Recovery proofs apply to the exact source tip and only to an unowned branch.
         root = self.create()
-        ws = module.Workspace(self.repo, "task")
+        ws = module.Workspace(module.Location(self.repo), "task")
         snapshot = module.release_snapshot(ws, "dev")
         with self.assertRaisesRegex(module.CliError, "checked out again"):
             module.delete_merged_branch(ws, snapshot)

@@ -20,7 +20,7 @@ ws create --workspace-name query --base-ref dev \
 ws status --workspace-name query
 ```
 
-**Feature directory.** Run in an explicitly chosen, trusted, non-Git directory separate from the source repositories. Register existing local checkouts, not remote URLs. Verify the repository paths before use: this directory can direct Git operations in other repositories. Do not assume a copied mapping is authorized.
+**Feature directory.** Run in an explicitly chosen, trusted, non-Git directory separate from the source repositories. Register existing primary checkout roots (real paths, not symlinks, linked worktrees or remote URLs). Verify the repository paths before use: this directory can direct Git operations in other repositories. Do not assume a copied mapping is authorized.
 
 ```sh
 ws init --id orders --repo api="/path/to/api" --repo web="/path/to/web"
@@ -33,7 +33,7 @@ ws list --repo api
 ws status --repo api --workspace-name query
 ```
 
-- `.git-workspace.json` maps the stable feature ID and aliases to local repositories. Repeating `init` with the same ID can add repositories without replacing an existing mapping. Pick distinct IDs for simultaneous efforts in a repository. Do not move active worktrees or edit the mapping to resolve a collision.
+- `.git-workspace.json` maps the stable feature ID and aliases to local repositories. Repeating `init` with the same ID can add repositories without replacing an existing mapping. Pick distinct IDs for simultaneous efforts in a repository; avoid IDs already used as `worktree/<id>` branches. Do not move active worktrees or edit the mapping to resolve a collision.
 - In the feature root, `list` groups workspaces by repository. Pass `--repo <alias>` to scope each other operation, **including integration and release**. Workspaces live under `work/<alias>/<name>/` on branches `worktree/<id>/<alias>/<name>`. This does not check out a different branch in the source directory or require its `.workspace/`.
 - A repository alias is not a Git remote. Each repository has its own base, target, verification and recovery branch. Keep joint test evidence outside the workspaces being retired.
 
@@ -81,6 +81,6 @@ Check the source, recovery target, archive, records and **ignored paths to disca
 
 Records are copied and verified before removing the checkout. The archive contains `archive.json` (revisions, recovery information, file hashes and discarded paths) and `records/` (all workspace materials except `worktree/`). Find it at `.workspace/.archives/<stamp>-<name>/` or `archives/<alias>/<stamp>-<name>/`. Links and special files in the records prevent release. If cleanup fails after publication, inspect both the archive and remaining workspace; do not force deletion.
 
-**An archive is not a code backup.** Recover a retained commit with `git worktree add -b <new-branch> <new-path> <commit>`. Keep an unmerged branch until another recovery copy is secured and verified. The archive does not save drafts in the checkout.
+**An archive is not a code backup.** Recover a retained commit with `git worktree add -b <new-branch> <new-path> <commit>`. Keep an unmerged branch until another recovery copy is secured and verified. The archive does not save drafts in the checkout. Do not remove the checkout manually: feature-directory release needs the registered worktree to verify ownership.
 
 For maintenance and regression tests see [the CLI guide](scripts/README.md).
