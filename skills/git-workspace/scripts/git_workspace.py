@@ -555,6 +555,125 @@ def cmd_integrate(location: Location, args) -> None:
     print(f"Integrated {head} into {args.target}. No push or release performed.")
 
 
+def review_git_command(root: Path, *args: str) -> list[str]:
+    # An unstaged diff must not refresh the index on disk or invoke fsmonitor.
+    return ["git", "--no-optional-locks", "--no-replace-objects", "-C", str(root),
+            "-c", "diff.autoRefreshIndex=false", "-c", "core.fsmonitor=false", *args]
+
+
+def review_git(root: Path, *args: str, allowed: tuple[int, ...] = (0,)):
+    result = subprocess.run(review_git_command(root, *args), capture_output=True,
+                            env=dict(os.environ, LC_ALL="C"))
+    if result.returncode not in allowed:
+        detail = os.fsdecode(result.stderr).strip()
+        raise CliError(detail or f"git {args[0]} failed (exit {result.returncode}).")
+    return result
+
+
+def review_base(ws: Workspace) -> str:
+    key = f"branch.{ws.branch}.workspaceBase"
+    value = review_git(ws.repo, "config", "--local", "--null", "--get-all", key,
+                       allowed=(0, 1)).stdout
+    if not re.fullmatch(rb"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\x00", value):
+        raise CliError(f"Expected one recorded full creation commit in {key}.")
+    base = value[:-1].decode("ascii").lower()
+    resolved = review_git(ws.repo, "rev-parse", "--verify", "--end-of-options",
+                          f"{base}^{{commit}}").stdout.strip()
+    if resolved != base.encode("ascii"):
+        raise CliError(f"Recorded baseline is not a commit: {base}")
+    return base
+
+
+def review_check(output: bytes, paths: list[bytes]) -> list[dict]:
+    if not output or not paths:
+        return []
+    # --check has no NUL framing. Match known paths verbatim, then omit source lines.
+    pattern = re.compile(rb"^(" + b"|".join(map(re.escape, sorted(paths, key=len, reverse=True)))
+                         + rb"):([0-9]+): ([^\n]+)\n", re.MULTILINE)
+    notes = []
+    offset = 0
+    while offset < len(output):
+        match = pattern.match(output, offset)
+        if match is None:
+            raise CliError("Could not attribute git diff --check findings; retry with the worktree idle.")
+        path, line, message = match.groups()
+        notes.append(dict(path=os.fsdecode(path), line=int(line), message=os.fsdecode(message)))
+        offset = match.end()
+        if (message.endswith(b".") and message != b"new blank line at EOF."
+                and output[offset:offset + 1] == b"+"):
+            offset = output.index(b"\n", offset) + 1
+    return notes
+
+
+def review_layer(tree: Path, *selection: str) -> tuple[dict, dict]:
+    flags = ("--no-ext-diff", "--no-textconv", "--no-renames", "--no-relative",
+             "--ignore-submodules=none", "--submodule=short", "--no-color")
+    stats = review_git(tree, "diff", *flags, "--numstat", "-z", *selection, "--").stdout
+    files, paths = [], []
+    for row in stats.split(b"\0")[:-1]:
+        added, deleted, path = row.split(b"\t", 2)
+        binary = added == deleted == b"-"
+        paths.append(path)
+        files.append(dict(path=os.fsdecode(path), added=None if binary else int(added),
+                          deleted=None if binary else int(deleted), binary=binary))
+    checked = review_git(tree, "diff", *flags, "--check", *selection, "--", allowed=(0, 2))
+    diagnostics = review_check(checked.stdout, paths)
+    if checked.returncode and not diagnostics:
+        detail = os.fsdecode(checked.stderr).strip()
+        raise CliError(detail or "Could not attribute git diff --check findings; retry with the worktree idle.")
+    command = shlex.join(review_git_command(tree, "diff", *flags, "--binary", *selection, "--"))
+    return dict(files=files, diff_command=command), dict(ok=checked.returncode == 0,
+                                                         diagnostics=diagnostics)
+
+
+def cmd_review(location: Location, args) -> int:
+    ws = workspace(location, args.workspace_name)
+    try:
+        head = inspect(ws, require_tree=True)
+        base = review_base(ws)
+        upstream = review_git(ws.repo, "for-each-ref", "--format=%(upstream:short)",
+                              f"refs/heads/{ws.branch}").stdout
+        upstream = os.fsdecode(upstream.rstrip(b"\n"))
+        if review_git(ws.tree, "ls-files", "--unmerged", "-z").stdout:
+            raise CliError(f"Worktree has unmerged index entries: {ws.tree}")
+        layers, checks = {}, {}
+        for layer, selection in (("committed", (base, head)), ("staged", ("--cached", head)),
+                                 ("unstaged", ())):
+            layers[layer], checks[layer] = review_layer(ws.tree, *selection)
+        commits = review_git(ws.repo, "rev-list", f"{base}..{head}").stdout.decode("ascii").splitlines()
+        layers["committed"]["commits"] = commits
+        paths = review_git(ws.tree, "ls-files", "--others", "--exclude-standard", "-z").stdout
+        untracked = [os.fsdecode(path) for path in paths.split(b"\0")[:-1]]
+        if inspect(ws, require_tree=True) != head or review_base(ws) != base:
+            raise CliError("Workspace HEAD or recorded baseline changed during review; retry when idle.")
+    except (OSError, subprocess.CalledProcessError) as exc:
+        detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) else str(exc)
+        raise CliError(detail or str(exc)) from exc
+
+    notes = ws.root / "NOTES.md"
+    lines = [f"Workspace: {ws.name}", f"Branch: {ws.branch}", f"Worktree: {str(ws.tree)!r}",
+             f"Notes: {str(notes)!r}", f"Base: {base}", f"HEAD: {head}",
+             f"Upstream: {upstream or '(none)'}", f"Commits since base: {len(commits)}"]
+    if not any(layer["files"] for layer in layers.values()) and not untracked:
+        lines.append("No changes in the committed diff, index or worktree.")
+    for layer, data in layers.items():
+        lines.append(f"{layer.capitalize()}: {len(data['files'])} changed path(s)")
+        for item in data["files"]:
+            stats = "binary" if item["binary"] else f"+{item['added']} -{item['deleted']}"
+            lines.append(f"  {item['path']!r}: {stats}")
+        check = checks[layer]
+        lines.append("  Diff check: " + ("passed" if check["ok"] else "findings"))
+        for note in check["diagnostics"]:
+            lines.append(f"    {note['path']!r}:{note['line']}: {note['message']}")
+        lines.append(f"  Full diff: {data['diff_command']}")
+    lines.append(f"Untracked: {len(untracked)} path(s); inspect separately (contents not read).")
+    lines.extend(f"  {path!r}" for path in untracked)
+    code = int(any(not check["ok"] for check in checks.values()))
+    return emit(args, "\n".join(lines), code=code, repo=str(ws.repo), repo_alias=location.alias,
+                name=ws.name, base=base, head=head, upstream=upstream or None, branch=ws.branch,
+                worktree=str(ws.tree), notes=str(notes), untracked=untracked, checks=checks, **layers)
+
+
 def file_digest(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
