@@ -389,7 +389,15 @@ def base_relation(ws: Workspace) -> str:
     return f"Base: {upstream}; ahead {ahead}, behind {behind}"
 
 
-def cmd_create(location: Location, args) -> None:
+@dataclass(frozen=True)
+class CreatePlan:
+    ws: Workspace
+    base: str
+    upstream: str | None
+    shared: str | None
+
+
+def prepare_create(location: Location, args) -> CreatePlan:
     root = location.repo
     ws = workspace(location, args.workspace_name)
     for name in ("goal", "acceptance"):
@@ -414,22 +422,133 @@ def cmd_create(location: Location, args) -> None:
             notes = Workspace(location, candidate).root / "NOTES.md"
             if notes.is_file() and not notes.is_symlink():
                 shared = candidate
-    if location.task_root is None:
-        ignore_workspace(root)
+    return CreatePlan(ws, base, upstream, shared)
+
+
+def create_workspace(plan: CreatePlan, args) -> None:
+    ws = plan.ws
+    if ws.layout.task_root is None:
+        ignore_workspace(ws.repo)
     ws.root.mkdir(parents=True)
     try:
-        git(root, "worktree", "add", "-b", ws.branch, str(ws.tree), base)
-        if upstream:
-            git(root, "branch", f"--set-upstream-to={upstream}", ws.branch)
-        git(root, "config", f"branch.{ws.branch}.workspaceBase", base)
-        write_records(ws, args, base, shared)
+        git(ws.repo, "worktree", "add", "-b", ws.branch, str(ws.tree), plan.base)
+        if plan.upstream:
+            git(ws.repo, "branch", f"--set-upstream-to={plan.upstream}", ws.branch)
+        git(ws.repo, "config", f"branch.{ws.branch}.workspaceBase", plan.base)
+        write_records(ws, args, plan.base, plan.shared)
     except (OSError, subprocess.CalledProcessError) as exc:
         raise CliError(
             f"Creation incomplete; inspect the preserved workspace: {ws.root}\n{exc}"
         ) from exc
-    print(f"Workspace created: {ws.name}\nBranch: {ws.branch}\nBase commit: {base}")
-    print(f"Workspace workdir\n  {ws.tree}")
-    print(f"Records: {ws.root / 'NOTES.md'}")
+
+
+def created_fields(plan: CreatePlan) -> dict:
+    ws = plan.ws
+    return dict(name=ws.name, branch=ws.branch, base=plan.base,
+                notes=str(ws.root / "NOTES.md"), worktree=str(ws.tree))
+
+
+def created_text(entry: dict) -> str:
+    return (
+        "Workspace created: {name}\nBranch: {branch}\nBase commit: {base}\n"
+        "Workspace workdir\n  {worktree}\nRecords: {notes}".format(**entry)
+    )
+
+
+def cmd_create(location: Location, args) -> int:
+    plan = prepare_create(location, args)
+    create_workspace(plan, args)
+    entry = created_fields(plan)
+    return emit(args, created_text(entry), **entry)
+
+
+def batch_item(item) -> argparse.Namespace:
+    def nonblank(value):
+        if not isinstance(value, str) or not value.strip():
+            return False
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+        return True
+
+    if not isinstance(item, dict):
+        raise CliError("Expected an object.")
+    unknown = item.keys() - {"name", "base_ref", "goal", "acceptance", "boundary", "context"}
+    if unknown:
+        raise CliError(f"Unknown fields: {', '.join(sorted(unknown))}")
+    for field in ("name", "base_ref", "goal"):
+        if not nonblank(item.get(field)):
+            raise CliError(f"{field} must be a nonblank UTF-8 string.")
+    if "\0" in item["base_ref"]:
+        raise CliError("base_ref must not contain NUL.")
+    for field in ("acceptance", "boundary", "context"):
+        values = item.get(field, [])
+        required = field == "acceptance"
+        if not isinstance(values, list) or (required and not values) or not all(map(nonblank, values)):
+            size = "a nonempty" if required else "an"
+            raise CliError(f"{field} must be {size} array of nonblank UTF-8 strings.")
+    return argparse.Namespace(
+        workspace_name=item["name"], base_ref=item["base_ref"], goal=item["goal"],
+        acceptance=item["acceptance"], boundary=item.get("boundary", []), context=item.get("context", []),
+    )
+
+
+def create_error(exc: Exception) -> str:
+    if isinstance(exc, subprocess.CalledProcessError):
+        return (exc.stderr or "").strip() or str(exc)
+    return str(exc)
+
+
+def cmd_batch(location: Location, args) -> int:
+    items = []
+    names = set()
+    for index, item in enumerate(args.items, 1):
+        try:
+            spec = batch_item(item)
+            if spec.workspace_name in names:
+                raise CliError(f"Duplicate workspace name: {spec.workspace_name}")
+            names.add(spec.workspace_name)
+            items.append(spec)
+        except CliError as exc:
+            raise CliError(f"Batch item {index}: {exc}") from exc
+
+    # Git rejects a branch if a parent or child ref already occupies its namespace.
+    try:
+        branches = git(location.repo, "for-each-ref", "--format=%(refname)", "refs/heads").stdout.splitlines()
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise CliError(create_error(exc)) from exc
+    plans = []
+    for index, spec in enumerate(items, 1):
+        try:
+            plan = prepare_create(location, spec)
+            ref = f"refs/heads/{plan.ws.branch}"
+            for branch in branches:
+                if ref.startswith(branch + "/") or branch.startswith(ref + "/"):
+                    raise CliError(f"Branch {plan.ws.branch} conflicts with {branch}.")
+            plans.append((plan, spec))
+        except (CliError, OSError, subprocess.CalledProcessError) as exc:
+            raise CliError(f"Batch item {index} ({spec.workspace_name}): {create_error(exc)}") from exc
+
+    # Every base is pinned before the first mutation, including before any Git hook runs.
+    created = []
+    failed = None
+    not_attempted = []
+    for index, (plan, spec) in enumerate(plans):
+        try:
+            create_workspace(plan, spec)
+        except (CliError, OSError, subprocess.CalledProcessError) as exc:
+            failed = dict(name=plan.ws.name, error=create_error(exc))
+            not_attempted = [remaining.ws.name for remaining, _ in plans[index + 1:]]
+            break
+        created.append(created_fields(plan))
+
+    lines = [created_text(entry) for entry in created]
+    if failed:
+        lines.append("Failed: {name}\n{error}".format(**failed))
+        lines.append("Not attempted: " + (", ".join(not_attempted) or "(none)"))
+    return emit(args, "\n\n".join(lines), code=1 if failed else 0,
+                created=created, failed=failed, not_attempted=not_attempted)
 
 
 def show_status(ws: Workspace, indent: str = "") -> None:
