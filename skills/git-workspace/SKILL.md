@@ -7,7 +7,7 @@ description: Manage isolated Git worktrees and handoff records for one or more l
 
 A **root** holds workspaces. A **repository** supplies branches and commits. A **workspace** is one local branch, one linked checkout and the records beside it. Any workspace can have children. Give each checkout one writer at a time and isolate builds, ports and test data. A small change with no isolation or handoff needs no workspace.
 
-`ws` below stands for the absolute path to this skill's `scripts/git-workspace-cli`. Run it at the root or in a managed checkout. It needs a POSIX shell, uv and Git 2.36+. You must verify authorization and test results. The CLI checks Git state; it does not enforce the boundaries written in notes, run tests or push.
+`ws` below stands for the absolute path to this skill's `scripts/git-workspace-cli`. Run it at the root or in a managed checkout; use `ws --help` or `ws <command> --help` for full options. It needs a POSIX shell, uv and Git 2.36+. You must verify authorization and test results. The CLI checks Git state; it does not enforce the boundaries written in notes, run tests or push.
 
 ## Find or bind repositories
 
@@ -20,11 +20,11 @@ ws list
 
 `init` adds bindings to `.workspace/config.json` without changing existing ones. Names default to directory names; use `--repo NAME=PATH` to disambiguate. In a Git root, `.workspace/` is excluded locally without editing the project's `.gitignore`.
 
-- `list` groups workspaces by repository. `list --repo orders-api` limits the view.
+- `list` groups workspaces by repository. Run it from the root to inspect all bound repositories and catch unregistered `.workspace/` directories; `list --repo orders-api` or running inside a managed checkout limits the view to one repository.
 - `create` needs `--repo NAME` only when the root has multiple repositories and the current checkout does not determine one.
-- Existing workspaces are addressed by name. Inside their checkouts, the repository and workspace default to the current ones. Run from the root to operate on another repository.
+- Address existing workspaces by name. Inside a checkout, the current workspace and repository are the defaults. If ownership is ambiguous or a repository is unavailable, inspect the intended workspace from the root with `ws status --repo NAME --workspace-name WORKSPACE`. Run from the root to operate on another repository.
 
-Use text for compact answers, or append `--json` for automation. Exit `0` means success, `1` means partial results or check findings, `2` means an error. Inspect partial writes before retrying. An incomplete list is not evidence that other work stopped.
+Use text for compact answers, or append `--json` for automation (see [the JSON contract](references/json-contract.md) for field definitions). Exit `0` means success, `1` means partial results or check findings, `2` means an error. Inspect partial writes before retrying. An incomplete list is not evidence that other work stopped.
 
 ## Create a workspace
 
@@ -76,7 +76,7 @@ The CLI preflights the entire batch and pins its bases before any checkout. A ru
 | Goal, Acceptance, Boundaries, Context | Coordinator: outcome, checks, permissions, starting points and shared facts |
 | Progress, Delivery | Workspace owner: work done, blockers, commit or patch, checks and outcomes, gaps |
 
-Keep code and builds in `worktree/`. Keep designs, coordination records and evidence to archive beside it. Link shared material rather than copying it. When a workspace receives contributions, its owner records the combined result. Keep cross-repository evidence outside any workspace due for release; in a Git root, put shared notes in a plain file directly under `.workspace/` rather than a non-hidden subdirectory, which `list` reports as an unregistered workspace.
+Keep code and builds in `worktree/`. Keep designs, coordination records and evidence to archive beside it. Link shared material rather than copying it. When a workspace receives contributions, its owner records the combined result. Keep cross-repository evidence outside any workspace due for release; in a Git root, once `ws init` or `ws create` has excluded `.workspace/`, put shared notes in a plain file directly under `.workspace/` rather than a non-hidden subdirectory, which `list` reports as an unregistered workspace.
 
 Use `status` for full revisions and paths. `at base` means HEAD is still at the recorded starting commit; `merged` means the upstream contains HEAD. Neither proves review or acceptance. Reconcile records with actual files, branches and live writers.
 
@@ -91,7 +91,7 @@ Freeze writes. Use the reported commands to inspect the actual committed diff fr
 
 The plan previews both tips. Review and test that exact pair. Only when authorized, run the printed command from its indicated root with both full IDs (`--expected-target`, `--expected-head`). Integrate children into their parent, verify the combined result, and repeat upward. A repository target needs its own authorization.
 
-`integrate` only fast-forwards a local branch and updates its checkout and index if present. It rejects divergent history and dirty or busy checkouts. Resolve divergence separately; if either tip changes, review and test again. Inspect the target after errors: a hook or post-merge check can fail after the branch moved. The CLI serializes cooperating Git writers, not independent Git commands. Do not delete lock files.
+`integrate` only fast-forwards a local branch (pass its short name without `refs/heads/`) and updates its checkout and index if present. It rejects divergent history and dirty or busy checkouts. When the target has diverged, merge the target into the candidate checkout, resolve conflicts, review and test the combined commit, then re-plan and run `integrate`. Inspect the target after errors: a hook or post-merge check can fail after the branch moved. The CLI serializes cooperating Git writers, not independent Git commands. Do not delete lock files.
 
 ## Archive and release
 
@@ -111,4 +111,4 @@ The CLI verifies the archive before removing the checkout. `.workspace/.archives
 
 **An archive is not a code backup.** Keep an unmerged branch until another recovery copy is verified. Recover a retained commit with `git worktree add -b <new-branch> <new-path> <commit>`.
 
-For automation, maintenance and tests see [the CLI guide](scripts/README.md).
+For CLI internals and tests see [the maintainer guide](scripts/README.md).

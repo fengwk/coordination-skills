@@ -92,6 +92,34 @@ class ListTests(WorkspaceFixture):
         self.assertIsNone(ws["ahead"])
         self.assertIsNone(ws["behind"])
 
+    def test_unresolved_upstream_from_included_config(self):
+        # Includes affect tracking, but must not supply a second creation baseline.
+        self.ok(self.init())
+        repo = self.repos["api"]
+        self.create("api", base=self.bases["api"])
+        branch = self.branch()
+        (repo / ".git/workspace.config").write_text(
+            f'[branch "{branch}"]\n'
+            '\tremote = retired-remote\n\tmerge = refs/heads/dev\n\tworkspaceBase = invalid\n',
+            encoding="utf-8",
+        )
+        self.git(repo, "config", "--local", "include.path", "workspace.config")
+        self.assertEqual("refs/heads/dev", self.git(repo, "config", "--get", f"branch.{branch}.merge"))
+        self.assertEqual("", self.git(repo, "for-each-ref", "--format=%(upstream)", f"refs/heads/{branch}"))
+
+        for command, args in (("status", ("--workspace-name", "smoke")), ("list", ())):
+            with self.subTest(command=command):
+                result = self.cli(command, "--json", "--repo", "api", *args)
+                self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+                report = json.loads(result.stdout)
+                self.assertFalse(report["ok"])
+                ws = report["workspace"] if command == "status" else report["workspaces"][0]
+                self.assertEqual(self.bases["api"], ws["base"])
+                self.assertTrue(ws["upstream_configured"])
+                for key in ("upstream", "upstream_ref", "ahead", "behind"):
+                    self.assertIsNone(ws[key])
+                self.assertIn("Configured upstream could not be resolved", ws["problems"])
+
     def test_list_batches_repo_and_worktree_evidence(self):
         # Eight active workspaces should not spawn repeated per-marker or registration probes.
         self.ok(self.init())
@@ -139,3 +167,26 @@ class ListTests(WorkspaceFixture):
             self.env["GIT_CONFIG_GLOBAL"] = previous
         self.assertEqual(0, res.returncode, res.stdout + res.stderr)
         self.assertIsNone(json.loads(res.stdout)["workspace"]["base"])
+
+    def test_list_inside_multi_repo_checkout_notes_repository_scope(self):
+        # Running list inside one repo's checkout omits peer repos and orphan dirs, so text output must say so.
+        self.ok(self.init())
+        api_ws = self.create("api", "api-slice")
+        self.create("web", "web-slice")
+        (self.workspace_root / ".workspace/orphan").mkdir()
+
+        root_res = self.cli("list")
+        self.assertEqual(1, root_res.returncode, root_res.stdout + root_res.stderr)
+        self.assertIn("Repository: api", root_res.stdout)
+        self.assertIn("Repository: web", root_res.stdout)
+        self.assertIn("Workspace: orphan", root_res.stdout)
+
+        scoped = self.ok(self.cli("list", cwd=api_ws / "worktree"))
+        self.assertIn("Repository: api", scoped)
+        self.assertNotIn("Repository: web", scoped)
+        self.assertIn("Note: limited to api from inside a managed checkout", scoped)
+        self.assertIn("run from the root", scoped)
+        self.assertNotIn(str(self.workspace_root), scoped)
+
+        explicit = self.ok(self.cli("list", "--repo", "api"))
+        self.assertNotIn("Note: limited to", explicit)

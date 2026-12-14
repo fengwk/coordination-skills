@@ -15,7 +15,7 @@ npx skills add fengwk/coordination-skills
 ```
 
 - [coding-coordination](skills/coding-coordination/SKILL.md) guides dependency planning, delegation, [code review](skills/coding-coordination/references/review-checklist.md) and integration testing.
-- [git-workspace](skills/git-workspace/SKILL.md) prepares worktrees in batches, collects review evidence and previews local integration. Its CLI needs a POSIX shell, [uv](https://docs.astral.sh/uv/) and Git 2.36+. uv supplies Python and runs the standard-library script in its own cached environment, leaving your project and system environments untouched. See [CLI usage and JSON output](skills/git-workspace/scripts/README.md).
+- [git-workspace](skills/git-workspace/SKILL.md) prepares worktrees in batches, collects review evidence and previews local integration. Its CLI needs a POSIX shell, [uv](https://docs.astral.sh/uv/) and Git 2.36+. uv supplies Python and runs the standard-library script in its own cached environment, leaving your project and system environments untouched. See [JSON contract](skills/git-workspace/references/json-contract.md) and [maintainer guide](skills/git-workspace/scripts/README.md).
 
 The default install is project-local. Add `-g` to use the skills across projects. Check for existing skills with the same names before replacing them. For hosts without [skills CLI](https://github.com/vercel-labs/skills) support, load each `SKILL.md` as instructions and keep its companion files alongside it.
 

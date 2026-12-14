@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -54,11 +54,14 @@ def emit(args, text: str, *, code: int = 0, **fields) -> int:
     return code
 
 
-def git(root: Path, *args: str, check: bool = True, input: str | None = None):
+def git(
+    root: Path, *args: str, check: bool = True, input: str | None = None, env: dict[str, str] | None = None,
+):
     return subprocess.run(
         ["git", *args],
         cwd=root,
         input=input,
+        env=env,
         text=True,
         errors="surrogateescape",  # Git's NUL-delimited file names need not be UTF-8.
         capture_output=True,
@@ -196,10 +199,23 @@ class Root:
         return self.path / ".workspace"
 
     def prepare_storage(self) -> None:
-        records_directory(self.storage)
+        # Git needs the directory to exist to apply directory-only ignore rules.
+        try:
+            self.storage.mkdir()
+        except FileExistsError:
+            records_directory(self.storage)
+            created = False
+        else:
+            created = True
         if self.path in self.repos.values():
-            ignore_workspace(self.path)
-        self.storage.mkdir(exist_ok=True)
+            try:
+                ignore_workspace(self.path)
+            except CLI_ERRORS:
+                if created:
+                    # Never remove existing storage or files added by a concurrent writer.
+                    with suppress(OSError):
+                        self.storage.rmdir()
+                raise
 
     def records(self, name: str) -> Path:
         validate_name(name)
@@ -466,21 +482,9 @@ def discover(cwd: Path) -> tuple[Root, Workspace | None]:
     return root, ws
 
 
-def resolve_workspace_repository(root: Root, tree: Path, name: str, *, command: str) -> str:
-    if os.path.lexists(tree / ".git"):
-        try:
-            plain_file(tree / ".git")
-            entries = worktrees(tree)
-            primary = Path(entries[0]["worktree"])
-            owner = root.owner(primary)
-            if any(Path(entry["worktree"]) == tree for entry in entries):
-                return owner
-            raise CliError(f"Checkout at {tree} does not match a registered worktree in {owner}.")
-        except CLI_ERRORS:
-            if command != "status":
-                raise
-    # When the checkout is absent (or broken during read-only status), inspect
-    # Git's own worktree registrations across bound repositories.
+def resolve_workspace_repository(root: Root, tree: Path, name: str) -> str:
+    # The checkout on disk cannot rule out a stale registration in another repo.
+    # Check the bound main repositories even when the checkout is usable.
     matches, unavailable = [], []
     for repo_name in sorted(root.repos):
         try:
@@ -521,10 +525,13 @@ def select_repository(root: Root, current: Workspace | None, args) -> str | None
     selected = args.repo[0] if explicit_repo else None
     if selected is not None and selected not in root.repos:
         raise CliError(f"Unknown repository: {selected}. Registered: {', '.join(root.repos)}.")
+    infer_owner = len(root.repos) > 1 and not explicit_repo
     if current:
         if selected is not None and selected != current.repository.name:
             raise CliError(f"Current checkout does not belong to {selected}; run from {root.path}.")
         selected = current.repository.name
+        if infer_owner and resolve_workspace_repository(root, current.tree, current.name) != selected:
+            raise CliError(f"Current checkout registration changed; inspect it from {root.path}.")
     if args.command == "list":
         return selected
     if args.command != "create":
@@ -536,18 +543,21 @@ def select_repository(root: Root, current: Workspace | None, args) -> str | None
         # record; do not maintain a second index or parse human-edited notes.
         tree = root.records(args.workspace_name) / "worktree"
         plain_directory(tree)
+        if infer_owner:
+            if current and tree == current.tree:
+                return selected
+            owner = resolve_workspace_repository(root, tree, args.workspace_name)
+            if current and owner != selected:
+                raise CliError(
+                    f"Workspace {args.workspace_name} belongs to {owner}; "
+                    f"current checkout belongs to {selected}, run from {root.path} to operate on another repository."
+                )
+            return owner
         if len(root.repos) > 1:
-            if selected is None:
-                return resolve_workspace_repository(root, tree, args.workspace_name, command=args.command)
-            # Use the selected repository's own registration, even when the
-            # checkout has been replaced: status must report that discrepancy.
+            # Use the explicitly selected repository's own registration, even
+            # when the checkout has been replaced: status reports discrepancies.
             entries = worktrees(root.repository(selected).path)
             if not any(Path(entry["worktree"]) == tree for entry in entries):
-                if current is not None and not explicit_repo:
-                    raise CliError(
-                        f"Workspace {args.workspace_name} is not registered in {selected}; "
-                        f"current checkout belongs to {selected}, run from {root.path} to operate on another repository."
-                    )
                 raise CliError(f"Workspace {args.workspace_name} is not registered in {selected}.")
     if selected is not None:
         return selected
@@ -562,24 +572,46 @@ def ref_commit(root: Path, ref: str) -> str:
 
 
 def local_branch(root: Path, name: str) -> str:
+    if name.startswith("refs/heads/"):
+        short = name[len("refs/heads/"):]
+        raise CliError(
+            f"Expected a local branch name without 'refs/heads/': {name!r} (use {short!r})."
+        )
+    if name.startswith("refs/"):
+        raise CliError(f"Expected a local branch name, not a full ref: {name!r}.")
     ref = f"refs/heads/{name}"
     if git(root, "check-ref-format", ref, check=False).returncode:
-        raise CliError(f"Invalid local branch: {name}")
+        raise CliError(f"Invalid local branch: {name!r}.")
+    if not branch_exists(root, ref):
+        if branch_exists(root, f"refs/remotes/{name}"):
+            raise CliError(
+                f"Local branch not found: {name!r} "
+                f"(found remote-tracking branch refs/remotes/{name}; pass a local branch name)."
+            )
+        raise CliError(
+            f"Local branch not found: {name!r}. Pass an existing local branch name without 'refs/heads/'."
+        )
     return ref_commit(root, ref)
 
 
-def require_commit_id(root: Path, value: str) -> str:
+def require_commit_id(root: Path, value: str, *, label: str = "commit ID") -> str:
     if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", value):
-        raise CliError("Expected a full commit ID, not a branch name or abbreviation.")
-    return ref_commit(root, value)
+        raise CliError(
+            f"Expected a full commit ID for {label}, not a branch name or abbreviation: {value!r}."
+        )
+    result = git(root, "rev-parse", "--verify", "--end-of-options", f"{value}^{{commit}}", check=False)
+    if result.returncode:
+        raise CliError(f"{label} does not match a commit in this repository: {value}")
+    commit = result.stdout.strip()
+    if commit != value.lower():
+        raise CliError(f"Expected a commit ID for {label}, not a tag object: {value}")
+    return commit
 
 
-def require_ancestor(root: Path, ancestor: str, descendant: str) -> None:
+def require_ancestor(root: Path, ancestor: str, descendant: str, message: str) -> None:
     result = git(root, "merge-base", "--is-ancestor", ancestor, descendant, check=False)
     if result.returncode == 1:
-        raise CliError(
-            "Commit is not an ancestor of the destination; merge and verify first."
-        )
+        raise CliError(message)
     if result.returncode:
         raise CliError(result.stderr.strip() or "Could not check commit ancestry.")
 
@@ -674,12 +706,13 @@ def inspect(ws: Workspace, *, clean: bool = False) -> str:
 
 
 def ignore_workspace(root: Path) -> None:
-    # This is local tooling state, not a change to the project's tracked files.
-    # Avoid dotfile probe names so rules like ".*" + "!*/" do not mask an unignored .workspace/.
-    probes = (".workspace/ignore-probe", ".workspace/ignore-probe/NOTES.md")
-
+    # Check the directory itself: even a trailing slash can match /.workspace/*,
+    # which allows exceptions for individual workspaces or configuration files.
     def ignored() -> bool:
-        return all(git(root, "check-ignore", "-q", "--", probe, check=False).returncode == 0 for probe in probes)
+        result = git(root, "check-ignore", "-q", "--", ".workspace", check=False)
+        if result.returncode != 1:
+            result.check_returncode()
+        return result.returncode == 0
 
     if ignored():
         return
@@ -771,10 +804,7 @@ CHECKOUT_REFS = {
 def resolve_base(root: Path, ref: str, current: Workspace | None) -> tuple[str, str | None]:
     """Pin a commit and, for a local branch, its exact upstream name."""
     if re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", ref):
-        commit = require_commit_id(root, ref)
-        if commit != ref.lower():
-            raise CliError(f"Expected a commit ID, not a tag object: {ref}")
-        return commit, None
+        return require_commit_id(root, ref, label="--base-ref"), None
 
     # Never ask Git to guess a short revision: tags can shadow branches, and
     # checkout-relative expressions would be evaluated in the primary checkout.
@@ -969,21 +999,27 @@ class WorkspaceReads:
             if line:
                 ref, oid, upstream = line.split("\0")
                 self.refs[ref] = (oid, upstream)
-        config = git(
-            root, "config", "--local", "--null", "--get-regexp", r"^branch\..*\.(workspacebase|merge)$",
-            check=False,
-        )
-        if config.returncode != 1 or config.stderr:
-            config.check_returncode()
-        self.config = {}
-        for entry in config.stdout.split("\0"):
-            if entry:
-                key, _, value = entry.partition("\n")
-                self.config.setdefault(key, []).append(value)
+
+        def config_entries(pattern: str, *options: str) -> list[str]:
+            result = git(root, "config", *options, "--null", "--get-regexp", pattern, check=False)
+            if result.returncode != 1 or result.stderr:  # Exit 1 with no output means no matches.
+                result.check_returncode()
+            return result.stdout.split("\0")[:-1]
+
+        # Only direct local configuration records the initial base, as in review.
+        self.base_config = {}
+        for entry in config_entries(r"^branch\..*\.workspacebase$", "--local"):
+            key, _, value = entry.partition("\n")
+            self.base_config.setdefault(key, []).append(value)
         keys = {f"refs/heads/{BRANCH_PREFIX}{name}" for name in names}
+        # Empty %(upstream) can mean either absent or configured but unresolvable.
+        # Only in that case consult Git's effective configuration, including includes.
+        self.merge_keys = set()
+        if any(not self.refs.get(key, (None, ""))[1] for key in keys):
+            self.merge_keys.update(config_entries(r"^branch\..*\.merge$", "--includes", "--name-only"))
         oids = {self.refs[key][0] for key in keys & self.refs.keys()}
         for name in names:
-            values = self.config.get(f"branch.{BRANCH_PREFIX}{name}.workspacebase", [])
+            values = self.base_config.get(f"branch.{BRANCH_PREFIX}{name}.workspacebase", [])
             if len(values) == 1 and re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", values[0]):
                 oids.add(values[0].lower())
         self.commits = set()
@@ -1000,7 +1036,7 @@ class WorkspaceReads:
         ref = f"refs/heads/{branch}"
         oid, upstream_ref = self.refs.get(ref, (None, ""))
         head = oid if oid in self.commits else None
-        base_values = self.config.get(f"branch.{branch}.workspacebase", [])
+        base_values = self.base_config.get(f"branch.{branch}.workspacebase", [])
         upstream = re.sub(r"^refs/(?:heads|remotes)/", "", upstream_ref) or None
         problems = []
         if not head:
@@ -1019,7 +1055,7 @@ class WorkspaceReads:
         item = dict(
             repo=self.repository.name, name=name, branch=branch, head=head, base=base, upstream=upstream,
             upstream_ref=upstream_ref or None,
-            upstream_configured=bool(upstream_ref or f"branch.{branch}.merge" in self.config),
+            upstream_configured=bool(upstream_ref or f"branch.{branch}.merge" in self.merge_keys),
             ahead=None, behind=None, dirty=None, worktree=None, notes=None,
             worktree_state="unknown", problems=problems,
         )
@@ -1183,6 +1219,11 @@ def cmd_list(root: Root, selected: str | None, args) -> int:
             detail = "No registered worktree; inspect the workspace records."
             lines.append(f"Workspace: {label} | Needs inspection: {detail}")
             errors.append(dict(repo=None, name=name, message=detail))
+    if getattr(args, "current_workspace", None) and selected is not None and len(root.repos) > 1 and not args.repo:
+        lines.append(
+            f"Note: limited to {selected} from inside a managed checkout; "
+            f"run from the root to inspect all repositories and unregistered directories."
+        )
     return emit(args, "\n".join(lines), code=int(bool(errors)), workspaces=workspaces, errors=errors)
 
 
@@ -1202,13 +1243,19 @@ def cmd_integrate(repository: Repository, args) -> int:
     head = inspect(ws, clean=True)
     target = local_branch(root, args.target)
     if not args.plan:
-        if head != require_commit_id(root, args.expected_head):
+        if head != require_commit_id(root, args.expected_head, label="--expected-head"):
             raise CliError("Candidate HEAD changed; review and verify the new commit.")
-        if target != require_commit_id(root, args.expected_target):
+        if target != require_commit_id(root, args.expected_target, label="--expected-target"):
             raise CliError(
                 "Target advanced or changed; merge its current tip into the candidate and verify again."
             )
-    require_ancestor(root, target, head)
+    require_ancestor(
+        root,
+        target,
+        head,
+        f"Target {args.target} is not an ancestor of {ws.branch}; "
+        f"merge {args.target} into {ws.branch} in {ws.tree}, verify, and run integrate again.",
+    )
     checked_out = branch_worktree(root, args.target)
     if checked_out is not None:
         plain_directory(checked_out)
@@ -1235,19 +1282,21 @@ def cmd_integrate(repository: Repository, args) -> int:
     if checked_out is None:
         git(root, "update-ref", f"refs/heads/{args.target}", head, target)
     else:
-        # Updating only the ref would leave the checked-out index and files stale.
-        merge_options = ("-c", f"branch.{args.target}.mergeoptions=") if "=" not in args.target else ()
+        # --config-env handles '=' in branch names. Pin the strategy too: a
+        # pull.twohead strategy such as 'ours' can disable even --ff-only.
         git(
             checked_out,
-            *merge_options,
+            f"--config-env=branch.{args.target}.mergeoptions=WS_EMPTY_MERGE_OPTIONS",
             "merge",
+            "--strategy=ort",
             "--ff-only",
             "--no-squash",
-            "--commit",
+            "--no-commit",
             "--no-edit",
             "--no-autostash",
             "--no-overwrite-ignore",
             head,
+            env=dict(os.environ, WS_EMPTY_MERGE_OPTIONS=""),
         )
         if dirty(checked_out):
             raise CliError(
@@ -1450,7 +1499,13 @@ def release_snapshot(ws: Workspace, merged_into: str | None) -> dict:
         if merged_into == ws.branch:
             raise CliError("Recovery target must differ from the workspace branch.")
         target = local_branch(ws.repository.path, merged_into)
-        require_ancestor(ws.repository.path, head, target)
+        require_ancestor(
+            ws.repository.path,
+            head,
+            target,
+            f"Workspace commit {head} is not contained in {merged_into}; "
+            f"integrate and verify it first, or omit --merged-into to keep {ws.branch}.",
+        )
     return {
         "root": str(ws.repository.root.path),
         "repo": ws.repository.name,
@@ -1674,7 +1729,11 @@ def build_parser():
     )
     listing = commands.add_parser(
         "list", help="Workspace trees grouped by repository; exit 1 if incomplete.",
-        description="Group this root's workspaces by repository and indent children under their Git upstreams.",
+        description="Group this root's workspaces by repository and indent children under their Git upstreams. "
+        "Run from the root to inspect all repositories and unregistered directories; "
+        "inside a managed checkout, output is limited to that checkout's repository.",
+        epilog="Exit status: 0 when complete; 1 when any repository or workspace needs inspection; 2 on error. "
+        "Example: list --repo orders-api",
     )
     create = commands.add_parser(
         "create", help="Create one workspace or a batch of independent workspaces.",
@@ -1711,24 +1770,34 @@ def build_parser():
     )
     create.set_defaults(func=cmd_create)
     status = commands.add_parser(
-        "status", help="Inspect Git state; does not judge task completion."
+        "status",
+        help="Inspect Git state; does not judge task completion.",
+        description="Inspect one workspace's branch, commits, upstream relation, working tree state and notes. "
+        "Does not judge task completion.",
+        epilog="Exit status: 0 when healthy; 1 when workspace problems need inspection; 2 on error. "
+        "Example: status --workspace-name orders",
     )
     status.set_defaults(func=cmd_status)
     review = commands.add_parser(
         "review", help="Collect changes and diff checks, not an acceptance decision.",
         description="Compare the recorded base to HEAD, the index and the working tree. "
         "List untracked paths separately. Does not run tests or read untracked contents.",
+        epilog="Exit status: 0 when diff checks pass; 1 when diff checks report findings; 2 on error. "
+        "Example: review --workspace-name orders",
     )
     review.set_defaults(func=cmd_review)
     integrate = commands.add_parser(
         "integrate",
         help="Fast-forward a local target to an already verified candidate.",
-        epilog="Example: integrate --workspace-name feature --target dev "
+        description="Fast-forward a local target branch to an already verified workspace candidate. "
+        "Rejects divergent history, dirty checkouts and active Git operations.",
+        epilog="Exit status: 0 on plan or update; 2 on error. "
+        "Example: integrate --workspace-name feature --target dev "
         "--expected-target <full-base-sha> --expected-head <full-verified-sha>",
     )
     integrate.add_argument("--plan", action="store_true", help="Check without updating; print a command pinned to both current tips.")
     integrate.add_argument(
-        "--target", required=True, help="Existing local branch; never a remote ref."
+        "--target", required=True, help="Existing local branch name without 'refs/heads/'; never a remote ref."
     )
     integrate.add_argument(
         "--expected-target", help="Full target commit used for verification. Required unless planning.",
@@ -1741,12 +1810,13 @@ def build_parser():
         "release",
         help="Plan release, or execute an unchanged confirmed plan.",
         description="Archive records and remove the checkout. Release children first, confirm from the root.",
-        epilog="Example: release --workspace-name feature --merged-into dev; "
+        epilog="Exit status: 0 on plan or release; 2 on error. "
+        "Example: release --workspace-name feature --merged-into dev; "
         "inspect the plan, then run its --confirm command.",
     )
     release.add_argument(
         "--merged-into",
-        help="Delete the workspace branch only if this local branch contains its tip.",
+        help="Delete the workspace branch only if this local branch (short name without 'refs/heads/') contains its tip.",
     )
     release.add_argument(
         "--confirm",
@@ -1762,7 +1832,7 @@ def build_parser():
         repo_help = {
             listing: "Limit output to one repository.",
             create: "Choose a repository if the root has several and no current workspace.",
-        }.get(command, "Check repository ownership; defaults to the workspace's repository.")
+        }.get(command, "Select the registered repository if ownership cannot be determined uniquely.")
         command.add_argument("--repo", action="append", default=[], metavar="NAME", help=repo_help)
     return parser
 

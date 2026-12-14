@@ -15,7 +15,7 @@ npx skills add fengwk/coordination-skills
 ```
 
 - [coding-coordination](skills/coding-coordination/SKILL.md) 指导主 Agent 梳理依赖、派发、[审查代码](skills/coding-coordination/references/review-checklist.md)和联调。
-- [git-workspace](skills/git-workspace/SKILL.md) 批量准备工作树、收集审查证据、预检本地合入。CLI 需要 POSIX shell、[uv](https://docs.astral.sh/uv/) 和 Git 2.36+。uv 提供 Python，在自己的缓存环境中运行这个只用标准库的脚本，不改动项目和系统环境。见 [CLI 用法与 JSON 输出](skills/git-workspace/scripts/README.md)。
+- [git-workspace](skills/git-workspace/SKILL.md) 批量准备工作树、收集审查证据、预检本地合入。CLI 需要 POSIX shell、[uv](https://docs.astral.sh/uv/) 和 Git 2.36+。uv 提供 Python，在自己的缓存环境中运行这个只用标准库的脚本，不改动项目和系统环境。见 [JSON 契约](skills/git-workspace/references/json-contract.md) 与 [维护说明](skills/git-workspace/scripts/README.md)。
 
 默认只安装到当前项目。跨项目使用可加 `-g`。替换同名技能前先核对来源。不支持 [skills CLI](https://github.com/vercel-labs/skills) 的宿主可直接加载对应的 `SKILL.md`，并保留配套文件。
 

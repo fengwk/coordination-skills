@@ -261,6 +261,28 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(".workspace/\n", ignore.read_text())
         self.assertNotIn("/.workspace/", (self.repo / ".git/info/exclude").read_text())
 
+    def test_create_excludes_storage_even_when_one_child_is_unignored(self):
+        # Ignoring most children is not enough: the real workspace may be an exception.
+        rules = "/.workspace/*\n!/.workspace/task/\n"
+        self.commit(self.repo, ".gitignore", rules)
+        root = self.create()
+        self.assertTrue((root / "NOTES.md").is_file())
+        self.assertEqual("", self.git("status", "--porcelain", "--untracked-files=all"))
+        self.assertEqual(rules, (self.repo / ".gitignore").read_text())
+
+    def test_init_rejects_visible_storage_without_removing_existing_directory(self):
+        # A higher-priority negation must stop init before it writes locks or bindings.
+        self.commit(self.repo, ".gitignore", "!/.workspace/\n/.workspace/*\n!/.workspace/config.json\n")
+        storage = self.repo / ".workspace"
+        storage.mkdir()
+        peer = self.repo.parent / "peer"
+        peer.mkdir()
+        self.git("init", "-b", "dev", cwd=peer)
+        result = self.cli("init", "--repo", str(peer))
+        self.assertEqual(2, result.returncode, result.stdout + result.stderr)
+        self.assertIn("override /.workspace/", result.stderr)
+        self.assertEqual([], list(storage.iterdir()))
+
     def test_create_ignores_workspace_when_gitignore_hides_dotfiles_only(self):
         # Dotfile ignore patterns must not trick ignore_workspace into leaving .workspace/ untracked.
         exclude = self.repo / ".git/info/exclude"
@@ -840,7 +862,16 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("Target advanced", result.stderr)
         result = self.integrate(base=target)
         self.assertEqual(2, result.returncode)
-        self.assertIn("not an ancestor", result.stderr)
+        self.assertIn("Target dev is not an ancestor of worktree/task", result.stderr)
+        self.assertIn("merge dev into worktree/task", result.stderr)
+        self.assertNotIn("destination", result.stderr)
+        plan = self.cli("integrate", "--workspace-name", "task", "--target", "dev", "--plan")
+        self.assertEqual(2, plan.returncode)
+        self.assertIn("Target dev is not an ancestor of worktree/task", plan.stderr)
+        unmerged_release = self.cli("release", "--workspace-name", "task", "--merged-into", "dev")
+        self.assertEqual(2, unmerged_release.returncode)
+        self.assertIn("not contained in dev", unmerged_release.stderr)
+        self.assertIn("--merged-into", unmerged_release.stderr)
         self.assertEqual(target, self.head("dev"))
 
     def test_integrate_rejects_dirty_candidate_or_target(self):
@@ -873,10 +904,27 @@ class WorkspaceTests(unittest.TestCase):
     def test_integrate_requires_full_commits_and_different_local_target(self):
         # Explicit IDs and local refs prevent branch ambiguity and stale evidence.
         self.create()
-        self.assertEqual(2, self.integrate(head="dev").returncode)
+        self.git("update-ref", "refs/remotes/origin/dev", self.base)
+        bad_head = self.integrate(head="dev")
+        self.assertEqual(2, bad_head.returncode)
+        self.assertIn("--expected-head", bad_head.stderr)
         self.assertEqual(2, self.integrate(target="worktree/task").returncode)
-        self.assertEqual(2, self.integrate(target="missing").returncode)
-        self.assertEqual(2, self.integrate(target="../bad").returncode)
+        for label, result, expected in (
+            ("full-ref target", self.integrate(target="refs/heads/dev"), "without 'refs/heads/'"),
+            ("remote target", self.integrate(target="origin/dev"), "remote-tracking branch"),
+            ("missing target", self.integrate(target="missing"), "Local branch not found"),
+            ("invalid target", self.integrate(target="../bad"), "Invalid local branch"),
+            ("missing commit", self.integrate(base="a" * 40), "--expected-target"),
+            (
+                "full-ref merged-into",
+                self.cli("release", "--workspace-name", "task", "--merged-into", "refs/heads/dev"),
+                "without 'refs/heads/'",
+            ),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(2, result.returncode)
+                self.assertIn(expected, result.stderr)
+                self.assertNotIn("Needed a single revision", result.stderr)
 
     def test_integrate_rejects_in_progress_git_operation(self):
         # A clean index does not imply that merge/rebase has finished.
@@ -938,6 +986,25 @@ class WorkspaceTests(unittest.TestCase):
         self.ok(self.integrate(head=commit))
         self.assertEqual(commit, self.head("dev"))
         self.assertEqual("", self.git("status", "--porcelain"))
+
+    def test_integrate_never_uses_a_strategy_that_forces_a_merge_commit(self):
+        # Git's 'ours' strategy can disable fast-forwarding even in the presence of --ff-only.
+        root = self.create()
+        commit = self.commit(root / "worktree")
+        for target, key, options in (
+            ("release=stable", "branch.release=stable.mergeoptions", "--strategy=ours --no-commit"),
+            ("integration", "pull.twohead", "ours"),
+        ):
+            with self.subTest(target=target):
+                self.git("switch", "-c", target, self.base)
+                self.git("config", key, options)
+                result = self.integrate(target=target, head=commit)
+                self.assertEqual(commit, self.head(target), result.stdout + result.stderr)
+                self.ok(result)
+                self.assertEqual("feature\n", (self.repo / "feature.txt").read_text())
+                self.assertEqual("", self.git("status", "--porcelain"))
+                self.assertFalse((self.repo / ".git/MERGE_HEAD").exists())
+                self.assertEqual(options, self.git("config", key))
 
     def test_checkout_rejects_symlinked_or_cross_wired_gitfile(self):
         # A worktree .git symlink or another checkout's gitfile must not bypass ownership or operation checks.
@@ -1093,10 +1160,12 @@ class WorkspaceTests(unittest.TestCase):
     def test_help_exposes_all_safety_parameters(self):
         # Help and skill must describe the same safety contract.
         for command, expected in (
-            ("integrate", ("--expected-target", "--expected-head", "--target", "--plan")),
-            ("release", ("--confirm", "--merged-into")),
+            ("list", ("--repo", "Run from the root", "Exit status: 0")),
+            ("status", ("--workspace-name", "Inspect one workspace", "Exit status: 0", "1 when workspace problems")),
+            ("integrate", ("--expected-target", "--expected-head", "--target", "--plan", "without 'refs/heads/'", "Exit status: 0")),
+            ("release", ("--confirm", "--merged-into", "without 'refs/heads/'", "Exit status: 0")),
             ("create", ("--acceptance", "--context", "--boundary", "--batch")),
-            ("review", ("--json", "--workspace-name", "--repo")),
+            ("review", ("--json", "--workspace-name", "--repo", "Exit status: 0", "1 when diff checks")),
             ("", ("Exit status: 0 on success", "1 on incomplete results or review findings", "2 on error")),
         ):
             result = subprocess.run(

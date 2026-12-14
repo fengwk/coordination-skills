@@ -730,7 +730,7 @@ class WorkspaceRootTests(WorkspaceFixture):
         self.assertEqual("web", broken["repo"])
         self.assertTrue(broken["problems"])
         self.refused(self.cli("release", "--workspace-name", "web-slice"))
-        # If another bound repo is unavailable, fallback refuses to guess ownership without --repo.
+        # If another bound repo is unavailable, refuse to guess ownership without --repo.
         parked_web = self.root / "parked web"
         self.repos["web"].rename(parked_web)
         try:
@@ -740,6 +740,51 @@ class WorkspaceRootTests(WorkspaceFixture):
             self.assertEqual(("api", "missing"), (direct["repo"], direct["worktree_state"]))
         finally:
             parked_web.rename(self.repos["web"])
+
+    def test_duplicate_registration_cannot_select_live_checkout_implicitly(self):
+        self.ok(self.init())
+        api, web = self.repos["api"], self.repos["web"]
+        tree = self.create("api") / "worktree"
+        head = self.commit(tree)
+        target = self.bases["api"]
+        # Both repositories can satisfy the exact same expected IDs, but only
+        # Web's checkout is live at the path registered in both repositories.
+        self.git(web, "fetch", "--no-tags", str(api), self.branch())
+        self.git(web, "reset", "--hard", target)
+        tree.rename(self.root / "parked API checkout")
+        self.git(web, "worktree", "add", "-b", self.branch(), str(tree), head)
+        self.git(web, "branch", "--set-upstream-to=dev", self.branch())
+        self.git(web, "config", f"branch.{self.branch()}.workspaceBase", target)
+
+        for cwd, args in (
+            (self.workspace_root, ("status", "--workspace-name", "smoke")),
+            (tree, ("status",)),
+            (tree, ("list",)),
+            (tree, self.create_args("peer")),
+        ):
+            with self.subTest(cwd=cwd, command=args[0]):
+                error = self.payload(*args, cwd=cwd, code=2)["error"]
+                self.assertIn("multiple repositories (api, web)", error)
+
+        with self.subTest(command="integrate"):
+            result = self.integrate("api", head)
+            self.assertEqual((target, target), (self.head(api, "dev"), self.head(web, "dev")))
+            self.refused(result)
+            self.assertIn("multiple repositories (api, web)", result.stderr)
+        self.assertFalse((self.workspace_root / ".workspace/peer").exists())
+
+        live = self.payload("status", "--repo", "web", "--workspace-name", "smoke")["workspace"]
+        self.assertEqual(("web", head, "present"), (live["repo"], live["head"], live["worktree_state"]))
+        stale = self.payload("status", "--repo", "api", "--workspace-name", "smoke", code=1)["workspace"]
+        self.assertEqual("api", stale["repo"])
+        self.assertIn("different repository", " ".join(stale["problems"]))
+
+        api.rename(self.root / "unavailable API")
+        for cwd in (self.workspace_root, tree):
+            with self.subTest(cwd=cwd, unavailable="api"):
+                error = self.payload("status", "--workspace-name", "smoke", cwd=cwd, code=2)["error"]
+                self.assertIn("Cannot verify unique repository ownership", error)
+                self.assertIn("--repo web", error)
 
     def test_case_insensitive_displaced_name_and_symlink_ancestor_hint(self):
         # Cross-repo displaced names stay reserved case-insensitively, and symlink ancestors give canonical-path hints.
@@ -762,7 +807,7 @@ class WorkspaceRootTests(WorkspaceFixture):
         self.ok(self.cli("init", "--repo", str(self.repos["api"]), cwd=other_root))
 
     def test_replaced_worktree_diagnoses_without_repo_selector(self):
-        # Read-only status falls back to Git registrations when a checkout is replaced, while writes stay refused.
+        # Git registrations let status diagnose a replaced checkout, while writes stay refused.
         self.ok(self.init())
         ws = self.create("api")
         tree = ws / "worktree"

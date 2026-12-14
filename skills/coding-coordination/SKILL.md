@@ -27,9 +27,9 @@ If a slice grows, pause its writer, reconcile outstanding edits, and establish a
 
 ## Keep decisions next to the work
 
-- Keep the design, decisions and acceptance criteria in the parent's `NOTES.md` or documents beside it. Link existing material instead of copying it. Each child needs its own scope and the relevant shared context, not the entire coordination history.
-- For parallel or multi-session work keep a compact record of slice, workspace or artifact, dependencies, owner or resumable handle, state and revision. Distinguish dispatched, delivered, reviewed, integrated and verified. The coordinator updates Progress and Delivery for workspaces it owns, including combined checks and remaining gaps.
-- Across repositories, link the separate candidates from a shared document at the root. Reuse an existing brief where appropriate. In a Git root, keep local coordination notes in a plain file under `.workspace/` (not an extra non-hidden subdirectory) so they do not dirty the primary checkout or look like an unregistered workspace. Record the exact revisions, targets, joint checks and outcomes outside the workspaces being retired. Deliver project files in their own repositories.
+- Keep the design, decisions and acceptance criteria in the parent workspace's handoff notes (with **git-workspace**, its `NOTES.md`) or documents beside it. Link existing material instead of copying it. Each child needs its own scope and the relevant shared context, not the entire coordination history.
+- For parallel or multi-session work keep a compact record of slice, workspace or artifact, dependencies, owner or resumable handle, state and revision. Distinguish dispatched, delivered, reviewed, integrated and verified. The coordinator updates the handoff's Progress and Delivery sections for workspaces it owns, including combined checks and remaining gaps.
+- Across repositories, link the separate candidates from a shared document at the root. Reuse an existing brief where appropriate. Keep local coordination notes where they do not dirty tracked checkouts, following **git-workspace**'s storage rules when using it. Record the exact revisions, targets, joint checks and outcomes outside the workspaces being retired. Deliver project files in their own repositories.
 
 ## Dispatch and advance
 
@@ -45,11 +45,13 @@ Select workers by their tools, permissions and useful context, not fixed role na
 
 Reconcile the records with live workers, actual files, commits and upstream relationships before reassigning work. Ask workers for progress before stopping, the commit or patch, checks actually run and remaining gaps. Reuse useful sessions with new evidence and instructions. Diagnose scope, permissions, tools and time limits before retrying. Confirm writers and their processes have stopped before transferring ownership. If uncertain, preserve the workspace and use separate isolation.
 
-Delivery is not acceptance. Freeze writes. Use the workspace review summary to locate changes, then inspect the **actual diff against the recorded baseline, new files and working state**. Check each acceptance condition, failure path, caller, schema, configuration, test and document affected. Look for weakened assertions, unnecessary complexity and unrelated edits. Prefer focused repeatable tests with a short intent comment; explain checks that remain manual. Read [the review checklist](references/review-checklist.md) for risky, cross-module or uncertain changes. Resolve material gaps and verify the corrected revision.
+Delivery is not acceptance. Freeze writes. Use the workspace review summary to locate changes, then inspect the **actual diff against the recorded baseline, new files and working state**. Check each acceptance condition, failure path, caller, schema, configuration, test and document affected. Look for weakened assertions, unnecessary complexity and unrelated edits. Prefer focused repeatable tests with a short intent comment; explain checks that remain manual. Resolve material gaps and verify the corrected revision.
+
+- For risky, cross-module or uncertain changes, read [the review checklist](references/review-checklist.md) before accepting the contribution.
 
 ## Integrate and close
 
-1. Merge reviewed changes into their owning branch in dependency order, preserving ancestry unless project rules say otherwise. Resolve conflicts and verify combined behavior before advancing a group to its parent. Isolated passing tests do not establish integration.
+1. Advance owning branches with reviewed changes in dependency order, preserving ancestry unless project rules say otherwise. When an owning or target branch has moved ahead, merge it into the candidate, resolve conflicts and verify combined behavior there before advancing the target. Isolated passing tests do not establish integration.
 2. Exercise cross-repository contracts end to end against the recorded candidates. If a candidate or target changes, incorporate the new state and repeat affected reviews and checks. Never simply refresh expected commit IDs.
 3. Use one integrator per target. Check the authorized target is contained in the candidate and both planned tips match the tested pair. Advance each authorized target separately in the required order. Cross-repository updates are not atomic: report partial success precisely and preserve remaining candidates. Never stash, reset or overwrite unrelated work.
 4. Retire authorized, owned workspaces children first once no dependents need them. Stop processes and preserve handoffs, recovery points and useful ignored outputs. On cancellation secure recoverable work before removal. Never delete by branch prefix.
