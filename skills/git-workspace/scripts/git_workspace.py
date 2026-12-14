@@ -462,24 +462,23 @@ def discover(cwd: Path) -> tuple[Root, Workspace | None]:
         for item in entries
     ):
         raise CliError(f"Not a registered workspace on branch {ws.branch}: {tree}")
-    checkout_operations(tree, common_dir(primary))
+    checkout_operations(tree, common_dir(primary), linked=True)
     return root, ws
 
 
 def resolve_workspace_repository(root: Root, tree: Path, name: str, *, command: str) -> str:
     if os.path.lexists(tree / ".git"):
-        plain_file(tree / ".git")
         try:
+            plain_file(tree / ".git")
             entries = worktrees(tree)
-        except subprocess.CalledProcessError:
-            if command != "status":
-                raise
-        else:
             primary = Path(entries[0]["worktree"])
             owner = root.owner(primary)
             if any(Path(entry["worktree"]) == tree for entry in entries):
                 return owner
             raise CliError(f"Checkout at {tree} does not match a registered worktree in {owner}.")
+        except CLI_ERRORS:
+            if command != "status":
+                raise
     # When the checkout is absent (or broken during read-only status), inspect
     # Git's own worktree registrations across bound repositories.
     matches, unavailable = [], []
@@ -602,24 +601,41 @@ OPERATION_MARKERS = (
 )
 
 
-def checkout_operations(tree: Path, expected_common: Path) -> list[str]:
+def checkout_operations(tree: Path, expected_common: Path, *, linked: bool = False) -> list[str]:
     """Verify checkout identity before trusting its Git operation markers."""
-    queries = [("--show-toplevel",), ("--git-common-dir",)]
+    dotgit = tree / ".git"
+    try:
+        info = dotgit.lstat()
+    except FileNotFoundError as exc:
+        raise CliError(f"Worktree belongs to a different repository (missing .git): {tree}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise CliError(f"Worktree belongs to a different repository (symlinked .git): {tree}")
+    if linked and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+        raise CliError(f"Worktree belongs to a different repository (expected linked .git file): {tree}")
+    queries = [("--show-toplevel",), ("--git-common-dir",), ("--absolute-git-dir",)]
     queries += [("--git-path", marker) for marker in OPERATION_MARKERS]
     result = git(tree, "rev-parse", *(arg for query in queries for arg in query))
     paths = result.stdout[:-1].split("\n")
     if len(paths) != len(queries):
         # rev-parse has no NUL framing for paths; fall back for literal newlines.
         paths = [git(tree, "rev-parse", *query).stdout[:-1] for query in queries]
-    top, common, *markers = paths
+    top, common, gitdir_raw, *markers = paths
     if Path(top).resolve() != tree or (tree / common).resolve() != expected_common:
         raise CliError(f"Worktree belongs to a different repository: {tree}")
+    if linked:
+        git_dir = Path(gitdir_raw).resolve()
+        backref = git_dir / "gitdir"
+        if git_dir.parent != expected_common / "worktrees" or backref.is_symlink() or not backref.is_file():
+            raise CliError(f"Worktree belongs to a different repository: {tree}")
+        recorded = os.fsdecode(backref.read_bytes()).rstrip("\r\n")
+        if (git_dir / Path(recorded)).resolve() != dotgit:
+            raise CliError(f"Worktree belongs to a different repository: {tree}")
     return [f"Git operation in progress ({name}): {tree}"
             for name, path in zip(OPERATION_MARKERS, markers) if (tree / path).exists()]
 
 
-def require_idle_checkout(repo: Path, tree: Path) -> None:
-    problems = checkout_operations(tree, common_dir(repo))
+def require_idle_checkout(repo: Path, tree: Path, *, linked: bool = False) -> None:
+    problems = checkout_operations(tree, common_dir(repo), linked=linked)
     if problems:
         raise CliError(problems[0])
 
@@ -651,7 +667,7 @@ def inspect(ws: Workspace, *, clean: bool = False) -> str:
         if not any(Path(entry["worktree"]) == ws.tree for entry in worktrees(ws.repository.path)):
             raise CliError(f"Not a registered Git worktree: {ws.tree}")
         raise CliError(f"worktree branch must be '{ws.branch}'.")
-    require_idle_checkout(ws.repository.path, ws.tree)
+    require_idle_checkout(ws.repository.path, ws.tree, linked=True)
     if clean and dirty(ws.tree):
         raise CliError(f"worktree has uncommitted changes: {ws.tree}")
     return local_branch(ws.repository.path, ws.branch)
@@ -659,14 +675,19 @@ def inspect(ws: Workspace, *, clean: bool = False) -> str:
 
 def ignore_workspace(root: Path) -> None:
     # This is local tooling state, not a change to the project's tracked files.
-    probe = ".workspace/.ignore-probe"
-    if git(root, "check-ignore", "-q", "--", probe, check=False).returncode == 0:
+    # Avoid dotfile probe names so rules like ".*" + "!*/" do not mask an unignored .workspace/.
+    probes = (".workspace/ignore-probe", ".workspace/ignore-probe/NOTES.md")
+
+    def ignored() -> bool:
+        return all(git(root, "check-ignore", "-q", "--", probe, check=False).returncode == 0 for probe in probes)
+
+    if ignored():
         return
     exclude = common_dir(root) / "info" / "exclude"
     exclude.parent.mkdir(exist_ok=True)
     with exclude.open("a", encoding="utf-8") as handle:
         handle.write("\n/.workspace/\n")
-    if git(root, "check-ignore", "-q", "--", probe, check=False).returncode:
+    if not ignored():
         raise CliError(
             "Repository ignore rules override /.workspace/; resolve them first."
         )
@@ -809,9 +830,11 @@ def create_workspace(plan: CreatePlan, args) -> None:
     ws.repository.root.claim(ws.name)
     try:
         git(ws.repository.path, "worktree", "add", "-b", ws.branch, str(ws.tree), plan.base)
+        # Drop any leftover config section from a manually removed branch before writing fresh metadata.
+        git(ws.repository.path, "config", "--local", "--remove-section", f"branch.{ws.branch}", check=False)
         if plan.upstream:
             git(ws.repository.path, "branch", f"--set-upstream-to=refs/heads/{plan.upstream}", ws.branch)
-        git(ws.repository.path, "config", f"branch.{ws.branch}.workspaceBase", plan.base)
+        git(ws.repository.path, "config", "--local", f"branch.{ws.branch}.workspaceBase", plan.base)
         write_records(ws, args, plan.base, plan.shared)
     except (OSError, subprocess.CalledProcessError) as exc:
         raise CliError(
@@ -946,38 +969,53 @@ class WorkspaceReads:
             if line:
                 ref, oid, upstream = line.split("\0")
                 self.refs[ref] = (oid, upstream)
-        keys = {f"refs/heads/{BRANCH_PREFIX}{name}" for name in names}
-        oids = sorted({self.refs[key][0] for key in keys & self.refs.keys()})
-        self.commits = set()
-        if oids:
-            result = git(
-                root, "cat-file", "--batch-check=%(objectname) %(objecttype)",
-                input="\n".join(oids) + "\n",
-            )
-            self.commits = {oid for oid, _, kind in (line.partition(" ") for line in result.stdout.splitlines())
-                            if kind == "commit"}
         config = git(
-            root, "config", "--null", "--get-regexp", r"^branch\..*\.(workspacebase|merge)$",
+            root, "config", "--local", "--null", "--get-regexp", r"^branch\..*\.(workspacebase|merge)$",
             check=False,
         )
         if config.returncode != 1 or config.stderr:
             config.check_returncode()
-        self.config = dict(entry.partition("\n")[::2] for entry in config.stdout.split("\0") if entry)
+        self.config = {}
+        for entry in config.stdout.split("\0"):
+            if entry:
+                key, _, value = entry.partition("\n")
+                self.config.setdefault(key, []).append(value)
+        keys = {f"refs/heads/{BRANCH_PREFIX}{name}" for name in names}
+        oids = {self.refs[key][0] for key in keys & self.refs.keys()}
+        for name in names:
+            values = self.config.get(f"branch.{BRANCH_PREFIX}{name}.workspacebase", [])
+            if len(values) == 1 and re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", values[0]):
+                oids.add(values[0].lower())
+        self.commits = set()
+        if oids:
+            result = git(
+                root, "cat-file", "--batch-check=%(objectname) %(objecttype)",
+                input="\n".join(sorted(oids)) + "\n",
+            )
+            self.commits = {oid for oid, _, kind in (line.partition(" ") for line in result.stdout.splitlines())
+                            if kind == "commit"}
 
     def describe(self, name: str) -> dict:
         branch = BRANCH_PREFIX + name
         ref = f"refs/heads/{branch}"
         oid, upstream_ref = self.refs.get(ref, (None, ""))
         head = oid if oid in self.commits else None
-        base = self.config.get(f"branch.{branch}.workspacebase")
+        base_values = self.config.get(f"branch.{branch}.workspacebase", [])
         upstream = re.sub(r"^refs/(?:heads|remotes)/", "", upstream_ref) or None
         problems = []
         if not head:
             problems.append(f"Workspace branch is missing or does not reference a commit: {branch}")
-        if base is not None and not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", base):
-            problems.append("Recorded initial base is not a full commit ID")
-            base = None
-        base = base.lower() if base else None
+        base = None
+        if len(base_values) > 1:
+            problems.append(f"Multiple recorded initial bases in branch.{branch}.workspaceBase")
+        elif len(base_values) == 1:
+            raw_base = base_values[0]
+            if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", raw_base):
+                problems.append("Recorded initial base is not a full commit ID")
+            elif raw_base.lower() not in self.commits:
+                problems.append(f"Recorded initial base is not a commit: {raw_base.lower()}")
+            else:
+                base = raw_base.lower()
         item = dict(
             repo=self.repository.name, name=name, branch=branch, head=head, base=base, upstream=upstream,
             upstream_ref=upstream_ref or None,
@@ -1027,7 +1065,7 @@ class WorkspaceReads:
             raise CliError(f"Worktree is missing; inspect its Git registration: {ws.tree}")
         if not entry:
             raise CliError(f"Not a registered Git worktree: {ws.tree}")
-        item["problems"].extend(checkout_operations(ws.tree, self.common))
+        item["problems"].extend(checkout_operations(ws.tree, self.common, linked=True))
         if entry.get("branch") != ref:
             raise CliError(f"worktree branch must be '{ws.branch}'.")
         if item["head"] is not None and entry.get("HEAD") != item["head"]:
@@ -1176,7 +1214,7 @@ def cmd_integrate(repository: Repository, args) -> int:
         plain_directory(checked_out)
         if not checked_out.is_dir():
             raise CliError(f"Target worktree is missing: {checked_out}")
-        require_idle_checkout(root, checked_out)
+        require_idle_checkout(root, checked_out, linked=checked_out != root)
         if (
             git(checked_out, "symbolic-ref", "HEAD").stdout.strip()
             != f"refs/heads/{args.target}"
@@ -1198,10 +1236,14 @@ def cmd_integrate(repository: Repository, args) -> int:
         git(root, "update-ref", f"refs/heads/{args.target}", head, target)
     else:
         # Updating only the ref would leave the checked-out index and files stale.
+        merge_options = ("-c", f"branch.{args.target}.mergeoptions=") if "=" not in args.target else ()
         git(
             checked_out,
+            *merge_options,
             "merge",
             "--ff-only",
+            "--no-squash",
+            "--commit",
             "--no-edit",
             "--no-autostash",
             "--no-overwrite-ignore",

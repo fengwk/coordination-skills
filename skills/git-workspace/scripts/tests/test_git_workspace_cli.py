@@ -261,6 +261,53 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(".workspace/\n", ignore.read_text())
         self.assertNotIn("/.workspace/", (self.repo / ".git/info/exclude").read_text())
 
+    def test_create_ignores_workspace_when_gitignore_hides_dotfiles_only(self):
+        # Dotfile ignore patterns must not trick ignore_workspace into leaving .workspace/ untracked.
+        exclude = self.repo / ".git/info/exclude"
+        original_exclude = exclude.read_bytes()
+        ignore = self.repo / ".gitignore"
+        ignore.write_text(".*\n!*/\n!.gitignore\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-m", "unignore directories over dotfiles")
+        blocked = self.cli(
+            "create", "--workspace-name", "blocked", "--base-ref", "dev",
+            "--goal", "task", "--acceptance", "verified",
+        )
+        self.assertEqual(2, blocked.returncode, blocked.stdout + blocked.stderr)
+        self.assertIn("override /.workspace/", blocked.stderr)
+        self.assertFalse((self.repo / ".workspace").exists())
+        self.assertEqual("", self.git("status", "--porcelain"))
+
+        # Start from a clean exclude file: a dotfile pattern without !*/ must still add /.workspace/.
+        exclude.write_bytes(original_exclude)
+        self.assertNotIn("/.workspace/", exclude.read_text())
+        ignore.write_text(".ignore*\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-m", "ignore dot-ignore files")
+        self.base = self.head()
+        root = self.create()
+        self.assertEqual("", self.git("status", "--porcelain"))
+        self.assertIn("/.workspace/", exclude.read_text())
+        commit = self.commit(root / "worktree")
+        self.ok(self.integrate(head=commit))
+        self.assertEqual(commit, self.head("dev"))
+
+    def test_create_clears_leftover_branch_config_on_reuse(self):
+        # Stale branch config from a manually deleted branch must not break or misconfigure a fresh workspace.
+        self.git("config", "branch.worktree/reused.remote", ".")
+        self.git("config", "branch.worktree/reused.merge", "refs/heads/dev")
+        self.git("config", "--add", "branch.worktree/reused.workspaceBase", "0" * 40)
+        self.git("config", "--add", "branch.worktree/reused.workspaceBase", "1" * 40)
+        self.create("reused", base=self.base)
+        status = self.cli("status", "--workspace-name", "reused", "--json")
+        self.ok(status)
+        ws = json.loads(status.stdout)["workspace"]
+        self.assertEqual(self.base, ws["base"])
+        self.assertIsNone(ws["upstream"])
+        self.assertFalse(ws["upstream_configured"])
+        self.assertEqual([], ws["problems"])
+        self.ok(self.cli("review", "--workspace-name", "reused", "--json"))
+
     def test_create_rejects_invalid_names_and_empty_contract(self):
         # Path and ref validation must precede workspace creation.
         for name in (
@@ -872,7 +919,7 @@ class WorkspaceTests(unittest.TestCase):
 
         def merge_then_modify(repo, *command, **kwargs):
             result = original(repo, *command, **kwargs)
-            if command[0] == "merge":
+            if "merge" in command:
                 (repo / "README.md").write_text("hook modification")
             return result
 
@@ -882,6 +929,46 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("after fast-forward", result.stderr)
         self.assertEqual(commit, self.head("dev"))
         self.assertTrue(root.exists())
+
+    def test_integrate_ignores_branch_mergeoptions(self):
+        # Custom branch mergeoptions such as --squash must not turn fast-forward into a dirty index.
+        root = self.create()
+        commit = self.commit(root / "worktree")
+        self.git("config", "branch.dev.mergeoptions", "--squash --no-commit")
+        self.ok(self.integrate(head=commit))
+        self.assertEqual(commit, self.head("dev"))
+        self.assertEqual("", self.git("status", "--porcelain"))
+
+    def test_checkout_rejects_symlinked_or_cross_wired_gitfile(self):
+        # A worktree .git symlink or another checkout's gitfile must not bypass ownership or operation checks.
+        root = self.create("smoke")
+        peer = self.create("peer")
+        tree = root / "worktree"
+        commit = self.commit(tree)
+        real_gitdir = Path(self.git("rev-parse", "--absolute-git-dir", cwd=tree))
+        (real_gitdir / "MERGE_HEAD").write_text(self.base + "\n")
+        peer_gitfile = (peer / "worktree/.git").read_bytes()
+        for kind in ("symlink_primary", "cross_wired_peer"):
+            with self.subTest(kind=kind):
+                dotgit = tree / ".git"
+                if dotgit.is_symlink() or dotgit.exists():
+                    dotgit.unlink()
+                if kind == "symlink_primary":
+                    dotgit.symlink_to(self.repo / ".git")
+                else:
+                    dotgit.write_bytes(peer_gitfile)
+                if (tree / "feature.txt").exists():
+                    (tree / "feature.txt").unlink()
+                status = self.cli("status", "--workspace-name", "smoke", "--json")
+                self.assertEqual(1, status.returncode, status.stdout + status.stderr)
+                ws = json.loads(status.stdout)["workspace"]
+                self.assertIsNone(ws["dirty"])
+                self.assertIn("different repository", " ".join(ws["problems"]))
+                self.assertEqual(2, self.cli("review", "--workspace-name", "smoke").returncode)
+                self.assertEqual(2, self.integrate("smoke", head=commit).returncode)
+                self.assertEqual(2, self.cli("release", "--workspace-name", "smoke").returncode)
+                self.assertEqual(self.base, self.head("dev"))
+                self.assertFalse((self.repo / ".workspace/.archives").exists())
 
     def test_competing_integrators_require_new_verification(self):
         # A second candidate cannot reuse validation against a superseded base.

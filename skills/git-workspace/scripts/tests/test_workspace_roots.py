@@ -761,6 +761,42 @@ class WorkspaceRootTests(WorkspaceFixture):
         self.assertIn("realpath", rejected.stderr)
         self.ok(self.cli("init", "--repo", str(self.repos["api"]), cwd=other_root))
 
+    def test_replaced_worktree_diagnoses_without_repo_selector(self):
+        # Read-only status falls back to Git registrations when a checkout is replaced, while writes stay refused.
+        self.ok(self.init())
+        ws = self.create("api")
+        tree = ws / "worktree"
+        notes = (ws / "NOTES.md").read_bytes()
+        rogue = self.root / "unregistered repo"
+        rogue.mkdir()
+        self.git(rogue, "init", "-b", "dev")
+        self.git(rogue, "config", "user.name", "Rogue")
+        self.git(rogue, "config", "user.email", "rogue@example.invalid")
+        self.commit(rogue, "README.md", "rogue\n")
+
+        tree.rename(self.root / "parked checkout")
+        for kind in ("standalone_repo", "unregistered_worktree", "symlinked_dotgit"):
+            with self.subTest(kind=kind):
+                if tree.exists():
+                    shutil.rmtree(tree)
+                if kind == "standalone_repo":
+                    tree.mkdir()
+                    self.git(tree, "init", "-b", "other")
+                elif kind == "unregistered_worktree":
+                    self.git(rogue, "worktree", "add", "--detach", str(tree), "dev")
+                else:
+                    tree.mkdir()
+                    (tree / ".git").symlink_to(self.repos["api"] / ".git")
+                diag = self.payload("status", "--workspace-name", "smoke", code=1)["workspace"]
+                self.assertEqual("api", diag["repo"])
+                self.assertIsNone(diag["dirty"])
+                self.assertIn("different repository", " ".join(diag["problems"]))
+                self.refused(self.cli("release", "--workspace-name", "smoke"))
+                self.assertEqual(notes, (ws / "NOTES.md").read_bytes())
+                self.assertEqual(self.bases["api"], self.head(self.repos["api"], self.branch()))
+                if kind == "unregistered_worktree":
+                    self.git(rogue, "worktree", "remove", "--force", str(tree))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -76,7 +76,7 @@ The CLI preflights the entire batch and pins its bases before any checkout. A ru
 | Goal, Acceptance, Boundaries, Context | Coordinator: outcome, checks, permissions, starting points and shared facts |
 | Progress, Delivery | Workspace owner: work done, blockers, commit or patch, checks and outcomes, gaps |
 
-Keep code and builds in `worktree/`. Keep designs, coordination records and evidence to archive beside it. Link shared material rather than copying it. When a workspace receives contributions, its owner records the combined result. Keep cross-repository evidence outside any workspace due for release.
+Keep code and builds in `worktree/`. Keep designs, coordination records and evidence to archive beside it. Link shared material rather than copying it. When a workspace receives contributions, its owner records the combined result. Keep cross-repository evidence outside any workspace due for release; in a Git root, put shared notes in a plain file directly under `.workspace/` rather than a non-hidden subdirectory, which `list` reports as an unregistered workspace.
 
 Use `status` for full revisions and paths. `at base` means HEAD is still at the recorded starting commit; `merged` means the upstream contains HEAD. Neither proves review or acceptance. Reconcile records with actual files, branches and live writers.
 

@@ -29,7 +29,7 @@ If a slice grows, pause its writer, reconcile outstanding edits, and establish a
 
 - Keep the design, decisions and acceptance criteria in the parent's `NOTES.md` or documents beside it. Link existing material instead of copying it. Each child needs its own scope and the relevant shared context, not the entire coordination history.
 - For parallel or multi-session work keep a compact record of slice, workspace or artifact, dependencies, owner or resumable handle, state and revision. Distinguish dispatched, delivered, reviewed, integrated and verified. The coordinator updates Progress and Delivery for workspaces it owns, including combined checks and remaining gaps.
-- Across repositories, link the separate candidates from a shared document at the root. Reuse an existing brief where appropriate. In a Git root, keep local coordination notes under `.workspace/` so they do not dirty the primary checkout. Record the exact revisions, targets, joint checks and outcomes outside the workspaces being retired. Deliver project files in their own repositories.
+- Across repositories, link the separate candidates from a shared document at the root. Reuse an existing brief where appropriate. In a Git root, keep local coordination notes in a plain file under `.workspace/` (not an extra non-hidden subdirectory) so they do not dirty the primary checkout or look like an unregistered workspace. Record the exact revisions, targets, joint checks and outcomes outside the workspaces being retired. Deliver project files in their own repositories.
 
 ## Dispatch and advance
 
