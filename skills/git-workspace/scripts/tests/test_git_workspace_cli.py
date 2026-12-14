@@ -318,15 +318,21 @@ class WorkspaceTests(unittest.TestCase):
         ]
         self.assertEqual(2, self.cli(*args).returncode)
         self.assertEqual("keep", (root / "extra.txt").read_text())
-        self.git("branch", "worktree/reserved")
-        args[2] = "reserved"
+        # Case-only variants must also collide on case-sensitive filesystems.
+        args[2] = "Task"
         self.assertEqual(2, self.cli(*args).returncode)
-        self.assertFalse((root.parent / "reserved").exists())
+        self.assertFalse((root.parent / "Task").exists())
+        self.git("branch", "worktree/Reserved")
+        for colliding in ("Reserved", "reserved"):
+            args[2] = colliding
+            self.assertEqual(2, self.cli(*args).returncode)
+            self.assertFalse((root.parent / colliding).exists())
         # A ref-namespace conflict must leave nothing that blocks a later retry.
-        self.git("branch", "worktree/nested/child")
-        args[2] = "nested"
-        self.assertEqual(2, self.cli(*args).returncode)
-        self.assertFalse((root.parent / "nested").exists())
+        self.git("branch", "worktree/Nested/child")
+        for colliding in ("Nested", "nested"):
+            args[2] = colliding
+            self.assertEqual(2, self.cli(*args).returncode)
+            self.assertFalse((root.parent / colliding).exists())
 
     def test_create_rejects_tracked_workspace(self):
         # Local excludes must not hide already tracked task state.

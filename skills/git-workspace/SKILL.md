@@ -34,7 +34,7 @@ ws create --repo orders-api --workspace-name orders --base-ref dev \
 ws status --workspace-name orders
 ```
 
-Choose a descriptive, root-wide name such as `order-query` using ASCII letters, digits, dots, underscores or hyphens. The branch `worktree/<name>` must also be free in its Git repository, including when other roots use that repository. Creation checks registrations in all bound repositories; a missing directory does not free its name. Inspect collisions instead of overwriting work. Run project commands in the printed `Workspace workdir`.
+Choose a descriptive, root-wide name (matched case-insensitively) such as `order-query` using ASCII letters, digits, dots, underscores or hyphens. The branch `worktree/<name>` must also be free in its Git repository, including when other roots use that repository. Creation checks registrations in all bound repositories; a missing directory does not free its name. Inspect collisions instead of overwriting work. Run project commands in the printed `Workspace workdir`.
 
 ```text
 .workspace/
@@ -48,7 +48,7 @@ Choose a descriptive, root-wide name such as `order-query` using ASCII letters, 
 
 ## Split without moving the parent
 
-Use the actual parent branch as `--base-ref`. A local branch becomes the upstream; the starting commit is pinned separately. `list` follows upstream relationships, not directory nesting or name prefixes. The CLI links the parent's shared context when the parent belongs to this root and repository.
+Use an explicit branch name or commit ID as `--base-ref` (not checkout-relative refs such as `HEAD` or `@`). A local branch becomes the upstream; the starting commit is pinned separately. `list` follows upstream relationships, not directory nesting or name prefixes. The CLI links the parent's shared context when the parent belongs to this root and repository.
 
 For ready siblings in one repository, supply one JSON array with `--batch -` or `--batch FILE`. All bases must already exist. Keep input files outside the checkout.
 

@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -593,6 +594,114 @@ class WorkspaceRootTests(WorkspaceFixture):
         self.assertEqual(self.bases["web"], self.head(unrelated / "worktree"))
         self.assertEqual(self.bases["api"], self.head(self.repos["api"], self.branch()))
         self.assertFalse(any((self.workspace_root / ".workspace/.archives").glob("*-smoke")))
+
+    def test_unmanaged_linked_worktree_cannot_redirect_to_primary_root(self):
+        # Only a primary checkout, a managed checkout, or a standalone root may run CLI operations.
+        api, web = self.repos["api"], self.repos["web"]
+        self.ok(self.init(f"web={web}", cwd=api))
+        self.create(api.name, "smoke", cwd=api)
+        subdir = api / "subdir"
+        subdir.mkdir()
+        self.assertIn("smoke", self.ok(self.cli("list", cwd=subdir)))
+        manual = self.root / "manual linked checkout"
+        self.git(api, "worktree", "add", "-b", "manual", str(manual), "dev")
+        for args in (
+            ["list"],
+            ["status", "--workspace-name", "smoke"],
+            [*self.create_args("rogue"), "--repo", api.name],
+            [*self.create_args("rogue"), "--repo", "web"],
+        ):
+            with self.subTest(args=args):
+                self.refused(self.cli(*args, cwd=manual))
+        self.assertFalse((api / ".workspace/rogue").exists())
+        self.assertEqual("", self.git(api, "branch", "--list", self.branch("rogue")))
+        self.assertEqual("", self.git(web, "branch", "--list", self.branch("rogue")))
+
+    def test_create_rejects_checkout_relative_base_refs(self):
+        # Reject HEAD/@ so splitting from a managed checkout never silently resolves the primary checkout's HEAD.
+        self.ok(self.init())
+        ws = self.create("api", "parent")
+        tree = ws / "worktree"
+        parent_head = self.commit(tree, "parent.txt", "parent change\n")
+        for bad_ref in ("HEAD", "head", "HEAD~1", "HEAD^", "@", "@{u}", "ORIG_HEAD"):
+            with self.subTest(base_ref=bad_ref):
+                result = self.cli(*self.create_args("child", base=bad_ref), cwd=tree)
+                self.refused(result)
+                self.assertIn("worktree/parent", result.stderr)
+                self.assertFalse((self.workspace_root / ".workspace/child").exists())
+                self.assertEqual("", self.git(self.repos["api"], "branch", "--list", self.branch("child")))
+        # Explicit branch names (including names starting with HEAD-) still work as expected.
+        self.git(self.repos["api"], "branch", "HEAD-fix", "dev")
+        self.ok(self.cli(*self.create_args("from-branch", base="HEAD-fix"), cwd=tree))
+        head_fix_ws = self.workspace_root / ".workspace/from-branch"
+        self.assertEqual(self.bases["api"], self.head(head_fix_ws / "worktree"))
+        self.ok(self.cli(*self.create_args("child", base="worktree/parent"), cwd=tree))
+        child = self.workspace_root / ".workspace/child"
+        self.assertEqual(parent_head, self.head(child / "worktree"))
+        self.assertEqual(
+            "worktree/parent",
+            self.git(child / "worktree", "rev-parse", "--abbrev-ref", "worktree/child@{upstream}"),
+        )
+
+    def test_missing_worktree_ownership_and_diagnostics_without_repo_selector(self):
+        # Multi-repo diagnostics resolve missing checkouts via Git registrations without weakening write checks.
+        self.ok(self.init())
+        api_ws = self.create("api", "api-slice")
+        web_ws = self.create("web", "web-slice")
+        # Nonexistent workspace reports missing directory rather than raw Errno 2 on worktree/.git.
+        missing = self.payload("status", "--workspace-name", "no-such-ws", code=2)
+        self.assertIn("Workspace directory is missing", missing["error"])
+        self.assertNotIn("Errno 2", missing["error"])
+        # Cross-repo address from inside another repository's checkout hints to run from the root.
+        cross = self.payload("status", "--workspace-name", "api-slice", cwd=web_ws / "worktree", code=2)
+        self.assertIn(str(self.workspace_root), cross["error"])
+        # Removing the checkout keeps Git registration: status reports missing (exit 1), writes stay refused (exit 2).
+        shutil.rmtree(api_ws / "worktree")
+        diag = self.payload("status", "--workspace-name", "api-slice", code=1)["workspace"]
+        self.assertEqual(("api", "missing"), (diag["repo"], diag["worktree_state"]))
+        self.assertTrue(diag["problems"])
+        review = self.payload("review", "--workspace-name", "api-slice", code=2)
+        self.assertIn("Worktree is missing", review["error"])
+        release = self.payload("release", "--workspace-name", "api-slice", code=2)
+        self.assertIn("Worktree is missing", release["error"])
+        self.assertTrue((api_ws / "NOTES.md").is_file())
+        self.assertEqual(self.bases["api"], self.head(self.repos["api"], self.branch("api-slice")))
+        # Broken .git file still lets read-only status resolve ownership, while release refuses.
+        (web_ws / "worktree/.git").write_text("gitdir: /nonexistent/path\n", encoding="utf-8")
+        broken = self.payload("status", "--workspace-name", "web-slice", code=1)["workspace"]
+        self.assertEqual("web", broken["repo"])
+        self.assertTrue(broken["problems"])
+        self.refused(self.cli("release", "--workspace-name", "web-slice"))
+        # If another bound repo is unavailable, fallback refuses to guess ownership without --repo.
+        parked_web = self.root / "parked web"
+        self.repos["web"].rename(parked_web)
+        try:
+            ambiguous = self.payload("status", "--workspace-name", "api-slice", code=2)
+            self.assertIn("--repo api", ambiguous["error"])
+            direct = self.payload("status", "--repo", "api", "--workspace-name", "api-slice", code=1)["workspace"]
+            self.assertEqual(("api", "missing"), (direct["repo"], direct["worktree_state"]))
+        finally:
+            parked_web.rename(self.repos["web"])
+
+    def test_case_insensitive_displaced_name_and_symlink_ancestor_hint(self):
+        # Cross-repo displaced names stay reserved case-insensitively, and symlink ancestors give canonical-path hints.
+        self.ok(self.init())
+        original = self.create("api", "Smoke")
+        moved = self.root / "displaced-case"
+        original.rename(moved)
+        self.refused(self.cli(*self.create_args("smoke"), "--repo", "web"))
+        self.assertFalse((self.workspace_root / ".workspace/smoke").exists())
+        self.assertEqual("", self.git(self.repos["web"], "branch", "--list", "worktree/*"))
+        # Symlink ancestor in repo path is rejected with actionable guidance.
+        symlink_parent = self.root / "symlink-root"
+        symlink_parent.symlink_to(self.root / "backend", target_is_directory=True)
+        other_root = self.root / "symlink-check-root"
+        other_root.mkdir()
+        rejected = self.cli("init", "--repo", str(symlink_parent), cwd=other_root)
+        self.refused(rejected)
+        self.assertIn("symlink", rejected.stderr)
+        self.assertIn("realpath", rejected.stderr)
+        self.ok(self.cli("init", "--repo", str(self.repos["api"]), cwd=other_root))
 
 
 if __name__ == "__main__":

@@ -98,13 +98,15 @@ class BatchTests(unittest.TestCase):
         (self.workspaces / "dangling").symlink_to(self.root / "missing")
         branches_before = self.git("for-each-ref", "refs/heads")
         for invalid in (
-            [], self.item("first"), self.item("../escape"), self.item("bad.lock"),
+            [], self.item("first"), self.item("First"), self.item("../escape"), self.item("bad.lock"),
             self.item("bad", repo="api"), self.item("bad", base_ref=" "),
+            self.item("bad", base_ref="HEAD"), self.item("bad", base_ref="@"),
             self.item("bad", goal=" "), self.item("bad", acceptance=[]),
             self.item("bad", acceptance=[0]), self.item("bad", boundary="scope"),
             self.item("bad", context=[" "]), self.item("bad", base_ref="worktree/first"),
-            self.item("bad", base_ref="missing"), self.item("existing"), self.item("nested"),
-            self.item("occupied"), self.item("dangling"),
+            self.item("bad", base_ref="missing"), self.item("existing"), self.item("EXISTING"),
+            self.item("nested"), self.item("NESTED"),
+            self.item("occupied"), self.item("OCCUPIED"), self.item("dangling"),
         ):
             with self.subTest(invalid=invalid):
                 result = self.batch([self.item("first"), invalid])
