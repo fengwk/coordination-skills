@@ -39,7 +39,7 @@ Select workers by their tools, permissions and useful context, not fixed role na
 - Give each worker the outcome, acceptance, baseline, write scope, constraints, starting points, known pitfalls, checks and evidence expected. If accessible notes cover these, send their location and only the missing information. Specify the checkout and record paths and allow access to both if needed. Limit any commit permission to the assigned branch; never imply merge or push rights.
 - Without shared files, supply a self-contained brief and inputs. Require a retrievable patch or commit against a named baseline plus test evidence. An inaccessible sandbox path or commit ID is not delivery. Keep workers read-only if changes cannot be transferred.
 - Process each delivery as soon as the host exposes it. Review, integrate accepted work and fill free slots as soon as dependencies allow. Advance only independent work while others run; do not repeat a live assignment.
-- With automatic result delivery, yield when nothing else can advance. With explicit waits, wait for any useful completion. With blocking calls, use native parallel batches if supported, otherwise proceed sequentially. Do not assume ending a turn will resume work on another host. Pending required work is not a final answer.
+- With automatic result delivery, yield when nothing else can advance. With explicit waits, wait for any useful completion. With blocking calls, use native parallel batches if supported, otherwise proceed sequentially. Do not assume ending a turn will resume work on another host.
 
 ## Resume and review
 
