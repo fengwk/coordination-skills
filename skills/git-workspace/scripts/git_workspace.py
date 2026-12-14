@@ -216,6 +216,22 @@ class Root:
             checked_repository(self.path, path)
         return Repository(self, name, path)
 
+    def require_available_name(self, name: str) -> None:
+        if not self.storage.is_dir():
+            return
+        folded = name.casefold()
+        for entry in self.storage.iterdir():
+            if entry.name.casefold() == folded:
+                raise CliError(f"Workspace name {name!r} conflicts with {entry}; inspect it or choose another name.")
+
+    def claim(self, name: str) -> None:
+        self.prepare_storage()
+        # Different repositories have independent Git locks. Recheck the shared
+        # namespace and reserve the directory together, before running Git hooks.
+        with writer_lock(self.storage / ".names.lock", secure=True):
+            self.require_available_name(name)
+            self.records(name).mkdir()
+
     def require_unregistered(self, trees: set[Path]) -> None:
         # A missing directory may still be registered in a different repository,
         # and case-insensitive filesystems cannot separate names that differ only in case.
@@ -425,7 +441,12 @@ def discover(cwd: Path) -> tuple[Root, Workspace | None]:
     entries = worktrees(tree)
     primary = Path(entries[0]["worktree"])
     if tree == primary:
-        return open_root(primary), None
+        # Git walks up into the enclosing checkout when a linked .git file is lost.
+        # A path inside its workspace storage must never inherit primary-root access.
+        root = open_root(primary)
+        if cwd == root.storage or root.storage in cwd.parents:
+            raise CliError(f"No valid workspace checkout at {cwd}. Inspect it from {primary}.")
+        return root, None
     if tree.name != "worktree" or tree.parent.parent.name != ".workspace":
         raise CliError(
             f"Run from a primary checkout, a managed workspace checkout, or a directory outside Git: {tree}"
@@ -679,12 +700,8 @@ def write_records(ws: Workspace, args, base: str, shared: str | None) -> None:
     )
 
 
-def local_branch_name(root: Path, ref: str) -> str | None:
-    name = ref[len("refs/heads/") :] if ref.startswith("refs/heads/") else ref
-    probe = git(
-        root, "show-ref", "--verify", "--quiet", f"refs/heads/{name}", check=False
-    )
-    return name if probe.returncode == 0 else None
+def branch_exists(root: Path, ref: str) -> bool:
+    return git(root, "show-ref", "--verify", "--quiet", ref, check=False).returncode == 0
 
 
 def base_relation(root: Path, head: str, upstream_head: str) -> tuple[int, int]:
@@ -724,28 +741,31 @@ class CreatePlan:
     shared: str | None
 
 
-CHECKOUT_REFS = (
-    "HEAD", "FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD",
+CHECKOUT_REFS = {
+    "@", "HEAD", "FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD", "REBASE_HEAD",
     "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_HEAD", "AUTO_MERGE",
-)
+}
 
 
-def check_base_ref(root: Path, ref: str, current: Workspace | None = None) -> None:
-    # Checkout-relative refs depend on which worktree runs git and never establish an upstream.
-    stripped = ref.strip()
-    is_at = stripped == "@" or stripped.startswith(("@~", "@^", "@{", "@:"))
-    upper = stripped.upper()
-    is_pseudo = any(
-        upper == name or upper.startswith((f"{name}~", f"{name}^", f"{name}@", f"{name}:"))
-        for name in CHECKOUT_REFS
-    )
-    if (is_at or is_pseudo) and not local_branch_name(root, ref):
-        hint = (
-            f" Use an explicit branch name (for example {current.branch}) or a full commit ID."
-            if current
-            else " Use an explicit branch name or a full commit ID."
-        )
-        raise CliError(f"Checkout-relative --base-ref {ref!r} is not allowed.{hint}")
+def resolve_base(root: Path, ref: str, current: Workspace | None) -> tuple[str, str | None]:
+    """Pin a commit and, for a local branch, its exact upstream name."""
+    if re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", ref):
+        commit = require_commit_id(root, ref)
+        if commit != ref.lower():
+            raise CliError(f"Expected a commit ID, not a tag object: {ref}")
+        return commit, None
+
+    # Never ask Git to guess a short revision: tags can shadow branches, and
+    # checkout-relative expressions would be evaluated in the primary checkout.
+    if ref.upper() not in CHECKOUT_REFS:
+        for prefix in ("refs/heads/", "refs/remotes/"):
+            full = ref if ref.startswith("refs/") else prefix + ref
+            if full.startswith(prefix) and branch_exists(root, full):
+                upstream = full[len(prefix):] if prefix == "refs/heads/" else None
+                return ref_commit(root, full), upstream
+
+    example = f" (for example {current.branch})" if current else ""
+    raise CliError(f"Invalid --base-ref {ref!r}. Use an explicit branch{example} or a full commit ID.")
 
 
 def prepare_create(repository: Repository, args, current: Workspace | None = None) -> CreatePlan:
@@ -755,15 +775,7 @@ def prepare_create(repository: Repository, args, current: Workspace | None = Non
         values = [args.goal] if name == "goal" else args.acceptance
         if any(not value.strip() for value in values):
             raise CliError(f"--{name} must not be blank.")
-    folded = ws.name.casefold()
-    if ws.path.exists():
-        raise CliError(f"Workspace already exists: {ws.path}; inspect status or choose another name.")
-    if repository.root.storage.is_dir():
-        for entry in repository.root.storage.iterdir():
-            if entry.name.casefold() == folded:
-                raise CliError(
-                    f"Workspace name {ws.name!r} conflicts with existing {entry}; choose another name."
-                )
+    repository.root.require_available_name(ws.name)
     ref = f"refs/heads/{ws.branch}"
     if git(root, "check-ref-format", ref, check=False).returncode:
         raise CliError(f"Invalid workspace branch: {ws.branch}")
@@ -777,11 +789,9 @@ def prepare_create(repository: Repository, args, current: Workspace | None = Non
         if existing_folded == ref_folded or existing_folded.startswith(prefix_folded):
             raise CliError(f"Branch already exists or conflicts with {ws.branch}; choose a different workspace name.")
     namespace = BRANCH_PREFIX.rstrip("/")
-    if local_branch_name(root, namespace):
+    if branch_exists(root, f"refs/heads/{namespace}"):
         raise CliError(f"Branch {namespace} blocks the workspace branch namespace.")
-    check_base_ref(root, args.base_ref, current=current)
-    base = ref_commit(root, args.base_ref)
-    upstream = local_branch_name(root, args.base_ref)
+    base, upstream = resolve_base(root, args.base_ref, current)
     shared = None
     if upstream and upstream.startswith(BRANCH_PREFIX):
         candidate = upstream[len(BRANCH_PREFIX):]
@@ -796,17 +806,11 @@ def prepare_create(repository: Repository, args, current: Workspace | None = Non
 
 def create_workspace(plan: CreatePlan, args) -> None:
     ws = plan.ws
-    ws.repository.root.prepare_storage()
-    # Repository locks are independent. Claim a root-wide name atomically
-    # before creating a branch, even when two repositories race for the name.
-    try:
-        ws.path.mkdir()
-    except FileExistsError as exc:
-        raise CliError(f"Workspace already exists: {ws.path}; use status to continue.") from exc
+    ws.repository.root.claim(ws.name)
     try:
         git(ws.repository.path, "worktree", "add", "-b", ws.branch, str(ws.tree), plan.base)
         if plan.upstream:
-            git(ws.repository.path, "branch", f"--set-upstream-to={plan.upstream}", ws.branch)
+            git(ws.repository.path, "branch", f"--set-upstream-to=refs/heads/{plan.upstream}", ws.branch)
         git(ws.repository.path, "config", f"branch.{ws.branch}.workspaceBase", plan.base)
         write_records(ws, args, plan.base, plan.shared)
     except (OSError, subprocess.CalledProcessError) as exc:
@@ -1643,7 +1647,7 @@ def build_parser():
     create.add_argument("--workspace-name", help="Root-wide unique slug; creates branch worktree/<name>.")
     create.add_argument(
         "--base-ref",
-        help="Explicit starting branch or commit (not HEAD/@); a local branch becomes the upstream.",
+        help="Explicit starting branch or full commit ID (not HEAD/@); a local branch becomes the upstream.",
     )
     create.add_argument("--goal", help="What the task must achieve.")
     create.add_argument(

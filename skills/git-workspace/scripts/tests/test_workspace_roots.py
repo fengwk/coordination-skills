@@ -166,6 +166,27 @@ class WorkspaceRootTests(WorkspaceFixture):
             item["name"]: item["repo"] for item in listing
         })
 
+    def test_missing_git_file_does_not_redirect_nested_checkout_writer(self):
+        # Without its gitfile, Git walks up from a Web checkout into the API repository.
+        api, web = self.repos["api"], self.repos["web"]
+        self.ok(self.init(f"web={web}", cwd=api))
+        tree = self.create("web", "web-slice", cwd=api) / "worktree"
+        subdir = tree / "subdir"
+        subdir.mkdir()
+        git_file = tree / ".git"
+        parked = self.root / "parked web gitfile"
+        git_file.rename(parked)
+        try:
+            result = self.cli(*self.create_args("rogue"), "--repo", api.name, cwd=subdir)
+            diag = self.payload("status", "--workspace-name", "web-slice", cwd=api, code=1)["workspace"]
+            self.assertEqual("web", diag["repo"])
+            self.assertTrue(diag["problems"])
+            self.refused(result)
+            self.assertFalse((api / ".workspace/rogue").exists())
+            self.assertEqual("", self.git(api, "branch", "--list", self.branch("rogue")))
+        finally:
+            parked.rename(git_file)
+
     def test_concurrent_registration_preserves_both_repositories(self):
         # Two simultaneous startup calls must not lose an accepted registration.
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -302,12 +323,19 @@ class WorkspaceRootTests(WorkspaceFixture):
         self.assertTrue((moved / "NOTES.md").is_file())
 
     def test_concurrent_cross_repo_creates_claim_name_only_once(self):
+        self.check_concurrent_claims({"api": "contested", "web": "contested"})
+
+    def test_concurrent_case_variants_share_one_root_wide_name(self):
+        # Repository-level locks alone cannot serialize these two claims.
+        self.check_concurrent_claims({"api": "Race", "web": "race"})
+
+    def check_concurrent_claims(self, names):
         self.ok(self.init())
         ready = Barrier(2, timeout=10)
 
         def create_in(alias):
             ready.wait()
-            return self.cli(*self.create_args("contested"), "--repo", alias)
+            return self.cli(*self.create_args(names[alias]), "--repo", alias)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = dict(zip(self.repos, pool.map(create_in, self.repos)))
@@ -315,16 +343,18 @@ class WorkspaceRootTests(WorkspaceFixture):
         winner, = (alias for alias, result in results.items() if result.returncode == 0)
         loser, = self.repos.keys() - {winner}
         self.refused(results[loser])
-        tree = self.workspace_root / ".workspace/contested/worktree"
+        storage = self.workspace_root / ".workspace"
+        self.assertEqual([names[winner]], [p.name for p in storage.iterdir() if p.is_dir()])
+        tree = storage / names[winner] / "worktree"
         report = self.payload("list")
         workspace, = report["workspaces"]
-        self.assertEqual((winner, "contested", str(tree)), (
+        self.assertEqual((winner, names[winner], str(tree)), (
             workspace["repo"], workspace["name"], workspace["worktree"],
         ))
         self.assertEqual([], report["errors"])
         self.assertTrue((tree.parent / "NOTES.md").is_file())
         self.assertEqual(self.bases[winner], self.head(tree))
-        self.assertEqual("", self.git(self.repos[loser], "branch", "--list", self.branch("contested")))
+        self.assertEqual("", self.git(self.repos[loser], "branch", "--list", "worktree/*"))
 
     def test_workspace_selection_cannot_be_ambiguous_or_redirected(self):
         # Repeating an init-style option on a single-repository command is not last-wins.
@@ -623,13 +653,16 @@ class WorkspaceRootTests(WorkspaceFixture):
         ws = self.create("api", "parent")
         tree = ws / "worktree"
         parent_head = self.commit(tree, "parent.txt", "parent change\n")
+        api = self.repos["api"]
+        # A real branch called @ must not turn the checkout-relative alias into a valid base.
+        self.git(api, "update-ref", "refs/heads/@", parent_head)
         for bad_ref in ("HEAD", "head", "HEAD~1", "HEAD^", "@", "@{u}", "ORIG_HEAD"):
             with self.subTest(base_ref=bad_ref):
                 result = self.cli(*self.create_args("child", base=bad_ref), cwd=tree)
                 self.refused(result)
                 self.assertIn("worktree/parent", result.stderr)
                 self.assertFalse((self.workspace_root / ".workspace/child").exists())
-                self.assertEqual("", self.git(self.repos["api"], "branch", "--list", self.branch("child")))
+                self.assertEqual("", self.git(api, "branch", "--list", self.branch("child")))
         # Explicit branch names (including names starting with HEAD-) still work as expected.
         self.git(self.repos["api"], "branch", "HEAD-fix", "dev")
         self.ok(self.cli(*self.create_args("from-branch", base="HEAD-fix"), cwd=tree))
@@ -642,6 +675,31 @@ class WorkspaceRootTests(WorkspaceFixture):
             "worktree/parent",
             self.git(child / "worktree", "rev-parse", "--abbrev-ref", "worktree/child@{upstream}"),
         )
+
+    def test_create_prefers_local_parent_branch_over_same_named_tag(self):
+        self.ok(self.init())
+        api = self.repos["api"]
+        parent = self.create("api", "parent")
+        tree = parent / "worktree"
+        parent_head = self.commit(tree, "parent.txt", "parent change\n")
+        branch = self.branch("parent")
+        branch_ref = f"refs/heads/{branch}"
+        self.git(api, "tag", branch, self.bases["api"])
+        # Both forms must pin the branch tip and set tracking without resolving the tag.
+        self.assertNotEqual(self.head(api, f"refs/tags/{branch}"), self.head(api, branch_ref))
+        for name, base in (("child-short", branch), ("child-full", branch_ref)):
+            with self.subTest(base_ref=base):
+                created = self.payload(*self.create_args(name, base=base), cwd=tree)
+                child = Path(created["worktree"])
+                self.assertEqual(parent_head, created["base"])
+                self.assertEqual(parent_head, self.head(child))
+                self.assertEqual(
+                    branch_ref,
+                    self.git(api, "for-each-ref", "--format=%(upstream)", f"refs/heads/{self.branch(name)}"),
+                )
+                notes = (child.parent / "NOTES.md").read_text(encoding="utf-8")
+                parent_notes = re.escape(str(parent / "NOTES.md"))
+                self.assertRegex(notes, rf"Shared context:[^\n]*(?:\.\./parent/NOTES\.md|{parent_notes})")
 
     def test_missing_worktree_ownership_and_diagnostics_without_repo_selector(self):
         # Multi-repo diagnostics resolve missing checkouts via Git registrations without weakening write checks.

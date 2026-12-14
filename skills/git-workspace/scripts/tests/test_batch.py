@@ -93,6 +93,7 @@ class BatchTests(unittest.TestCase):
         # Validate the entire plan against the repository as it stood before execution.
         self.git("branch", "worktree/existing")
         self.git("branch", "worktree/nested/child")
+        self.git("tag", "tag-only")
         self.workspaces.mkdir()
         (self.workspaces / "occupied").mkdir()
         (self.workspaces / "dangling").symlink_to(self.root / "missing")
@@ -101,6 +102,7 @@ class BatchTests(unittest.TestCase):
             [], self.item("first"), self.item("First"), self.item("../escape"), self.item("bad.lock"),
             self.item("bad", repo="api"), self.item("bad", base_ref=" "),
             self.item("bad", base_ref="HEAD"), self.item("bad", base_ref="@"),
+            self.item("bad", base_ref="tag-only"), self.item("bad", base_ref="dev~0"),
             self.item("bad", goal=" "), self.item("bad", acceptance=[]),
             self.item("bad", acceptance=[0]), self.item("bad", boundary="scope"),
             self.item("bad", context=[" "]), self.item("bad", base_ref="worktree/first"),

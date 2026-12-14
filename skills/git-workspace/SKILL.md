@@ -34,7 +34,7 @@ ws create --repo orders-api --workspace-name orders --base-ref dev \
 ws status --workspace-name orders
 ```
 
-Choose a descriptive, root-wide name (matched case-insensitively) such as `order-query` using ASCII letters, digits, dots, underscores or hyphens. The branch `worktree/<name>` must also be free in its Git repository, including when other roots use that repository. Creation checks registrations in all bound repositories; a missing directory does not free its name. Inspect collisions instead of overwriting work. Run project commands in the printed `Workspace workdir`.
+Choose a descriptive name such as `order-query` using ASCII letters, digits, dots, underscores or hyphens. Names must be unique across the root ignoring case. Use the original spelling in commands. The branch `worktree/<name>` must also be free in its Git repository, including when other roots use that repository. Creation checks registrations in all bound repositories; a missing directory does not free its name. Inspect collisions instead of overwriting work. Run project commands in the printed `Workspace workdir`.
 
 ```text
 .workspace/
@@ -48,7 +48,7 @@ Choose a descriptive, root-wide name (matched case-insensitively) such as `order
 
 ## Split without moving the parent
 
-Use an explicit branch name or commit ID as `--base-ref` (not checkout-relative refs such as `HEAD` or `@`). A local branch becomes the upstream; the starting commit is pinned separately. `list` follows upstream relationships, not directory nesting or name prefixes. The CLI links the parent's shared context when the parent belongs to this root and repository.
+Use the parent branch or a full commit ID as `--base-ref`, not `HEAD`, `@`, tags or revision expressions. A short branch name selects the local branch before a remote-tracking branch; use `refs/heads/...` or `refs/remotes/...` to specify which. Only a local branch becomes the upstream. The starting commit is pinned separately. `list` follows upstream relationships, not directory nesting or name prefixes. The CLI links the parent's shared context when the parent belongs to this root and repository.
 
 For ready siblings in one repository, supply one JSON array with `--batch -` or `--batch FILE`. All bases must already exist. Keep input files outside the checkout.
 

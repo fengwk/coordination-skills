@@ -318,10 +318,14 @@ class WorkspaceTests(unittest.TestCase):
         ]
         self.assertEqual(2, self.cli(*args).returncode)
         self.assertEqual("keep", (root / "extra.txt").read_text())
-        # Case-only variants must also collide on case-sensitive filesystems.
+        # On case-insensitive filesystems Task and task refer to the same path.
+        entries = {p.name for p in root.parent.iterdir()}
+        branches = self.git("for-each-ref", "refs/heads")
         args[2] = "Task"
         self.assertEqual(2, self.cli(*args).returncode)
-        self.assertFalse((root.parent / "Task").exists())
+        self.assertEqual(entries, {p.name for p in root.parent.iterdir()})
+        self.assertEqual(branches, self.git("for-each-ref", "refs/heads"))
+        self.assertEqual("keep", (root / "extra.txt").read_text())
         self.git("branch", "worktree/Reserved")
         for colliding in ("Reserved", "reserved"):
             args[2] = colliding
