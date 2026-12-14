@@ -3,7 +3,7 @@
 import json
 import os
 
-from test_task_workspaces import WorkspaceFixture
+from test_workspace_roots import WorkspaceFixture
 
 
 class ListTests(WorkspaceFixture):
@@ -11,7 +11,7 @@ class ListTests(WorkspaceFixture):
         # Git paths are bytes on POSIX; one untracked path must not break the entire list.
         self.ok(self.init())
         tree = self.create("api") / "worktree"
-        self.create("web")
+        self.create("web", "peer")
         (tree / os.fsdecode(b"draft-\xff")).touch()
         report = json.loads(self.ok(self.cli("list", "--json")))
         self.assertEqual({"api": True, "web": False}, {
@@ -27,7 +27,7 @@ class ListTests(WorkspaceFixture):
         status = json.loads(self.ok(self.cli("status", "--json", "--repo", "api", "--workspace-name", "smoke")))
         ws = status["workspace"]
         expected = {
-            "repo": "api", "name": "smoke", "branch": self.branch("api"),
+            "repo": "api", "name": "smoke", "branch": self.branch(),
             "head": self.bases["api"], "base": self.bases["api"], "upstream": "dev",
             "ahead": 0, "behind": 1, "dirty": True,
             "worktree": str(root / "worktree"), "notes": str(root / "NOTES.md"),

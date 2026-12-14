@@ -142,17 +142,32 @@ class BatchTests(unittest.TestCase):
         self.assertFalse((self.workspaces / "third").exists())
         self.assertNotIn("refs/heads/worktree/third", self.git("for-each-ref", "refs/heads"))
 
-    def test_task_root_selects_one_repository_for_text_batch(self):
-        # Task-root batching uses the external layout and requires an explicit alias.
-        task = self.root / "feature root"
-        task.mkdir()
-        self.check(self.run_command(str(CLI), "init", "--id", "delivery", "--repo", f"api={self.repo}", cwd=task))
+    def test_independent_root_requires_selector_for_multi_repo_batch(self):
+        root = self.root / "workspace root"
+        root.mkdir()
+        web = self.root / "web repo"
+        web.mkdir()
+        self.git("init", "-b", "dev", cwd=web)
+        self.git("-c", "user.name=Batch Test", "-c", "user.email=batch@example.invalid",
+                 "-c", f"core.hooksPath={self.hooks}", "commit", "--allow-empty", "-m", "web base", cwd=web)
+        self.check(self.run_command(
+            str(CLI), "init", "--repo", f"api={self.repo}", "--repo", f"web={web}", cwd=root
+        ))
         items = [self.item("first"), self.item("second")]
-        self.check(self.batch(items, cwd=task), 2)
-        self.assertFalse((task / "work").exists())
-        output = self.check(self.batch(items, "--repo", "api", cwd=task))
+        self.check(self.batch(items, cwd=root), 2)
         for name in ("first", "second"):
-            tree = task / "work" / "api" / name / "worktree"
+            self.assertFalse((root / ".workspace" / name).exists())
+        for repo in (self.repo, web):
+            self.assertEqual("", self.git("branch", "--list", "worktree/*", cwd=repo))
+
+        output = self.check(self.batch(items, "--repo", "api", cwd=root))
+        for name in ("first", "second"):
+            workspace = root / ".workspace" / name
+            tree = workspace / "worktree"
             self.assertIn(str(tree), output)
-            self.assertEqual(f"worktree/delivery/api/{name}", self.git("branch", "--show-current", cwd=tree))
+            self.assertTrue((workspace / "NOTES.md").is_file())
+            self.assertEqual(f"worktree/{name}", self.git("branch", "--show-current", cwd=tree))
+            self.assertEqual(self.base, self.git("rev-parse", "HEAD", cwd=tree))
+        self.assertEqual("", self.git("branch", "--list", "worktree/*", cwd=web))
         self.assertFalse(self.workspaces.exists())
+        self.assertFalse((web / ".workspace").exists())

@@ -266,6 +266,7 @@ class WorkspaceTests(unittest.TestCase):
         for name in (
             "../outside",
             ".archives",
+            "config.json",
             "a..b",
             "a/b",
             "a.lock",
@@ -416,6 +417,21 @@ class WorkspaceTests(unittest.TestCase):
             self.cli("status", "--workspace-name", "line.a").stdout,
         )
 
+    def test_release_follows_live_upstreams_not_workspace_names(self):
+        # A split after preview must not let the parent disappear under a live child.
+        parent = self.create("orders")
+        args, _ = self.plan("orders", target="dev")
+        child = self.create("csv", base="worktree/orders")
+        blocked = self.cli(*args)
+        self.assertEqual(2, blocked.returncode)
+        self.assertIn("csv", blocked.stderr)
+        self.assertTrue((parent / "NOTES.md").is_file())
+        self.assertFalse((parent.parent / ".archives").exists())
+        self.release("csv", target="worktree/orders")
+        self.assertFalse(child.exists())
+        self.release("orders", target="dev")
+        self.assertFalse(parent.exists())
+
     def test_commit_base_records_no_upstream(self):
         # Only a local branch can serve as the base a workspace merges back into.
         root = self.create(base=self.base)
@@ -517,15 +533,16 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("uncommitted changes", result.stderr)
         self.assertTrue(root.exists())
 
-    def test_release_after_manual_worktree_removal(self):
-        # Remaining records and a retained branch are still recoverable.
+    def test_missing_registration_preserves_records_and_branch(self):
+        # A name and a matching branch alone cannot prove ownership of the records.
         root = self.create()
+        notes = (root / "NOTES.md").read_bytes()
         self.git("worktree", "remove", str(root / "worktree"))
-        self.assertIn(
-            "records can still be released",
-            self.cli("status", "--workspace-name", "task").stdout,
-        )
-        self.release()
+        report = self.cli("status", "--workspace-name", "task")
+        self.assertEqual(1, report.returncode)
+        self.assertIn("Worktree is missing", report.stdout)
+        self.assertEqual(2, self.cli("release", "--workspace-name", "task").returncode)
+        self.assertEqual(notes, (root / "NOTES.md").read_bytes())
         self.assert_branch("worktree/task")
 
     def test_release_rejects_relocated_and_wrong_branch_worktrees(self):
@@ -698,7 +715,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_branch_deletion_transaction_detects_changed_recovery_ref(self):
         # A non-cooperating target update must leave the source branch intact.
         root = self.create()
-        ws = module.Workspace(module.Location(self.repo), "task")
+        ws = module.Workspace(module.open_root(self.repo).repository(self.repo.name), "task")
         snapshot = module.release_snapshot(ws, "dev")
         self.git("worktree", "remove", str(root / "worktree"))
         self.commit(self.repo, "other.txt")
@@ -709,7 +726,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_branch_deletion_refuses_new_checkout_or_changed_source_tip(self):
         # Recovery proofs apply to the exact source tip and only to an unowned branch.
         root = self.create()
-        ws = module.Workspace(module.Location(self.repo), "task")
+        ws = module.Workspace(module.open_root(self.repo).repository(self.repo.name), "task")
         snapshot = module.release_snapshot(ws, "dev")
         with self.assertRaisesRegex(module.CliError, "checked out again"):
             module.delete_merged_branch(ws, snapshot)

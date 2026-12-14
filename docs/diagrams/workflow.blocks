@@ -1,36 +1,21 @@
 ---
-title: Orders · UI fixes do not block CSV export
+title: "Order date filters: once query lands, export can start"
 ---
 blocks
 col
-  card Start A and B in parallel {@contract accent}
-    Contract: include the start and end dates
-  row
-    box Backend · api
-      col
-        card Query filters {info #A @query}
-          Implement and test both dates
-        card Review A · merge to api/int {@gate}
-        card CSV export {info #C @export}
-          Build on the integrated query
-        card Review C · test merged API {ok @api}
-    box Frontend · web
-      col
-        card Filter UI {info #B @ui}
-          Send filters for both actions
-        card Review B · end date missing {warn @review}
-        card Fix the date range {info #B @fix}
-          Add a test for the missing date
-        card Recheck and accept web/ui {ok @web}
-  card Verify both commits together {accent @final}
-    Compare order IDs in the UI and CSV
-contract => query
-contract => ui
-query -> gate
-gate => export
-export -> api
-ui -> review
-review ~> fix
-fix -> web
-api => final
-web => final
+  grid 3
+    card A · Query {info @a}
+      api · order-query
+      Review and merge into order-results
+    card C · Export {info @c}
+      api · order-export
+      Waits for A to land, not for B
+    card B · UI {info @b}
+      web · order-ui
+      Starts in parallel with A
+  card Cross-repository test {ok @test}
+    Pin the api and web candidate commits
+    Check that the UI and CSV return the same set of order IDs
+a => c
+c => test
+b => test

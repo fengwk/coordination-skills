@@ -3,11 +3,10 @@
 import json
 import os
 import shlex
-import subprocess
 import tempfile
 from pathlib import Path
 
-from test_task_workspaces import WorkspaceFixture
+from test_workspace_roots import WorkspaceFixture
 
 
 class ReviewTests(WorkspaceFixture):
@@ -16,10 +15,10 @@ class ReviewTests(WorkspaceFixture):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
         self.repo = self.root / "repo 'quoted' 工作"
-        self.task = self.root / "task"
+        self.workspace_root = self.root / "workspace root"
         self.repos = {"api": self.repo}
         self.repo.mkdir()
-        self.task.mkdir()
+        self.workspace_root.mkdir()
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         self.env.update(
             GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
@@ -29,8 +28,7 @@ class ReviewTests(WorkspaceFixture):
         self.git(self.repo, "config", "user.name", "Review Test")
         self.git(self.repo, "config", "user.email", "review@example.invalid")
         self.base = self.commit(self.repo, "README", "base\n")
-        self.branch = "worktree/smoke"
-        self.key = f"branch.{self.branch}.workspaceBase"
+        self.key = f"branch.{self.branch()}.workspaceBase"
 
     def create_repo_workspace(self):
         self.ok(self.cli(*self.create_args("smoke"), cwd=self.repo))
@@ -103,11 +101,11 @@ class ReviewTests(WorkspaceFixture):
                 else:
                     self.assertEqual(1, len(notes))
 
-    def test_feature_checkout_without_upstream_has_clean_evidence(self):
+    def test_workspace_without_upstream_has_clean_evidence(self):
         # Keep the same repository selector as list/status; omit empty patches from text.
         self.ok(self.init())
         self.ok(self.cli(*self.create_args("smoke", self.base), "--repo", "api"))
-        options = ("--repo", "api", "--workspace-name", "smoke")
+        options = ("--workspace-name", "smoke")
         result = json.loads(self.ok(self.cli("review", *options, "--json")))
         self.assertEqual("api", result["repo"])
         self.assertEqual(str(self.repo), result["repository"])
@@ -117,7 +115,7 @@ class ReviewTests(WorkspaceFixture):
         self.assertEqual([], result["untracked"])
         for layer in ("committed", "staged", "unstaged"):
             self.assertEqual([], result[layer]["files"])
-        text = self.ok(self.cli("review", *options))
+        text = self.ok(self.cli("review", *options, "--repo", "api"))
         self.assertIn("No changes", text)
         self.assertNotIn("Full diff:", text)
 

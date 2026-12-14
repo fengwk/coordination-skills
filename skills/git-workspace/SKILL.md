@@ -1,112 +1,114 @@
 ---
 name: git-workspace
-description: Manage Git worktrees and handoffs in a repository or feature directory. Use to prepare parallel coding workspaces, collect changes for review, plan and apply a verified local fast-forward, or archive records and release owned worktrees.
+description: Manage isolated Git worktrees and handoff records for one or more local repositories. Use to create or inspect workspaces, collect review evidence, plan and apply a verified local fast-forward, or archive records and release owned worktrees.
 ---
 
 # Git workspace
 
-One workspace is one branch, one linked checkout (`worktree/`) and a sibling `NOTES.md`. Give it one writer at a time. Isolate builds, ports and test data too. A small edit with no isolation or handoff requirement needs no workspace.
+A **root** holds workspaces. A **repository** supplies branches and commits. A **workspace** is one local branch, one linked checkout and the records beside it. Any workspace can have children. Give each checkout one writer at a time and isolate builds, ports and test data. A small change with no isolation or handoff needs no workspace.
 
-`ws` below means the absolute path to this skill's `scripts/git-workspace-cli`, not a global command. Run it from the indicated directory. It needs a POSIX shell, uv and Git 2.36+; uv supplies Python. It does not run tests, judge acceptance or push.
+`ws` below stands for the absolute path to this skill's `scripts/git-workspace-cli`. Run it at the root or in a managed checkout. It needs a POSIX shell, uv and Git 2.36+. You must verify authorization and test results. The CLI checks Git state; it does not enforce the boundaries written in notes, run tests or push.
 
-Use plain text for compact answers. Append `--json` to a command for automation. Exit `0` means the operation succeeded, `1` means incomplete results or diff findings (inspect the output), `2` means an error. Never infer completion from a Git status or retry a partial write blindly.
+## Find or bind repositories
 
-## Choose one layout
-
-**Repository.** Run in the existing Git repository. No initialization is needed. The CLI uses the primary checkout, keeps records under `.workspace/<name>/`, creates `worktree/<name>` branches and locally excludes `.workspace/` without editing the project's `.gitignore`.
+Use a primary checkout or an ordinary directory outside Git as the root. A primary checkout includes its own repository automatically. For a fresh directory or to add repositories, register their primary checkouts **at the root**. Use `ws list` to inspect existing work before creating more. Use trusted real paths, not symlinks, linked worktrees or remote URLs. Check any existing bindings before authorizing writes in other repositories.
 
 ```sh
+ws init --repo /src/orders-api --repo /src/orders-web
 ws list
-ws create --workspace-name query --base-ref dev \
-  --goal 'Add a date filter' --acceptance 'Both date boundaries are tested'
-ws status --workspace-name query
 ```
 
-**Feature directory.** Run in an explicitly chosen, trusted, non-Git directory separate from the source repositories. Register existing primary checkout roots (real paths, not symlinks, linked worktrees or remote URLs). Verify the repository paths before use: this directory can direct Git operations in other repositories. Do not assume a copied mapping is authorized.
+`init` adds bindings to `.workspace/config.json` without changing existing ones. Names default to directory names; use `--repo NAME=PATH` to disambiguate. In a Git root, `.workspace/` is excluded locally without editing the project's `.gitignore`.
+
+- `list` groups workspaces by repository. `list --repo orders-api` limits the view.
+- `create` needs `--repo NAME` only when the root has multiple repositories and the current checkout does not determine one.
+- Existing workspaces are addressed by name. Inside their checkouts, the repository and workspace default to the current ones. Run from the root to operate on another repository.
+
+Use text for compact answers, or append `--json` for automation. Exit `0` means success, `1` means partial results or check findings, `2` means an error. Inspect partial writes before retrying. An incomplete list is not evidence that other work stopped.
+
+## Create a workspace
 
 ```sh
-ws init --id orders --repo api="/path/to/api" --repo web="/path/to/web"
-ws create --repo api --workspace-name int --base-ref dev \
-  --goal 'Integrate filter changes' --acceptance 'API contract tests pass'
-ws create --repo api --workspace-name query --base-ref worktree/orders/api/int \
-  --goal 'Add a date filter' --acceptance 'Both date boundaries are tested'
-ws list
-ws list --repo api
-ws status --repo api --workspace-name query
+ws create --repo orders-api --workspace-name orders --base-ref dev \
+  --goal 'Filter orders by date' --acceptance 'Query and CSV return the same order IDs'
+ws status --workspace-name orders
 ```
 
-- `.git-workspace.json` maps the stable feature ID and aliases to local repositories. Repeating `init` with the same ID can add repositories without replacing an existing mapping. Pick distinct IDs for simultaneous efforts in a repository; avoid IDs already used as `worktree/<id>` branches. Do not move active worktrees or edit the mapping to resolve a collision.
-- In the feature root, `list` groups workspaces by repository. Pass `--repo <alias>` to scope each other operation, **including integration and release**. Workspaces live under `work/<alias>/<name>/` on branches `worktree/<id>/<alias>/<name>`. This does not check out a different branch in the source directory or require its `.workspace/`.
-- A repository alias is not a Git remote. Each repository has its own base, target, verification and recovery branch. Keep joint test evidence outside the workspaces being retired.
+Choose a descriptive, root-wide name such as `order-query` using ASCII letters, digits, dots, underscores or hyphens. The branch `worktree/<name>` must also be free in its Git repository, including when other roots use that repository. Creation checks registrations in all bound repositories; a missing directory does not free its name. Inspect collisions instead of overwriting work. Run project commands in the printed `Workspace workdir`.
 
-## Prepare ready slices
+```text
+.workspace/
+├── orders/
+│   ├── NOTES.md
+│   └── worktree/
+├── order-query/
+├── order-export/
+└── csv-escaping/
+```
 
-For several independent slices in **one repository**, pipe a JSON array to `--batch -`. Omit `--repo api` in repository mode. Each base must already exist; do not include a parent and a child based on that new parent in the same request.
+## Split without moving the parent
+
+Use the actual parent branch as `--base-ref`. A local branch becomes the upstream; the starting commit is pinned separately. `list` follows upstream relationships, not directory nesting or name prefixes. The CLI links the parent's shared context when the parent belongs to this root and repository.
+
+For ready siblings in one repository, supply one JSON array with `--batch -` or `--batch FILE`. All bases must already exist. Keep input files outside the checkout.
 
 ```sh
-ws create --repo api --batch - <<'EOF'
+ws create --repo orders-api --batch - <<'EOF'
 [
-  {"name":"filters","base_ref":"worktree/orders/api/int","goal":"Validate filters","acceptance":["Invalid dates fail"]},
-  {"name":"csv","base_ref":"worktree/orders/api/int","goal":"Escape CSV cells","acceptance":["Quotes round-trip"],"boundary":["CSV encoder only"]}
+  {"name":"order-query","base_ref":"worktree/orders","goal":"Filter orders","acceptance":["Both date boundaries are included"]},
+  {"name":"order-export","base_ref":"worktree/orders","goal":"Export matching orders","acceptance":["CSV fields round-trip"]}
 ]
 EOF
+ws create --repo orders-api --workspace-name csv-escaping --base-ref worktree/order-export \
+  --goal 'Escape CSV fields' --acceptance 'Quotes and commas round-trip'
+ws list
 ```
 
-The CLI preflights the entire input and pins the bases before creating any workspace. A runtime failure stops the batch without rolling back earlier items. Inspect the failed item, including any partial files, and do not recreate successful ones. `boundary` and `context` are optional arrays of strings. `--batch FILE` also works; keep the file outside the checkout so it stays clean.
+This yields `orders` with children `order-query` and `order-export`, and `csv-escaping` under `order-export`. All four directories are peers. Any further split follows the same rule. Create a group only when the combined changes need verification before entering the parent.
+
+The CLI preflights the entire batch and pins its bases before any checkout. A runtime failure stops at the failed item without rolling back earlier work. Inspect partial files and resume only what remains. Optional `boundary` and `context` arrays correspond to repeatable `--boundary` and `--context` arguments.
 
 ## Hand off and resume
 
-Use simple unique slugs for workspace names, IDs and aliases. `--base-ref` resolves to a commit; a local branch also becomes the upstream. Use the actual parent workspace branch as a child's base to link shared context and show the hierarchy in `list`. Add repeatable `--acceptance`, `--boundary` and `--context` arguments as needed. Start project commands in the printed `Workspace workdir`, not in the record directory.
-
-| `NOTES.md` section | Owner and contents |
+| `NOTES.md` section | Responsibility |
 |---|---|
-| Header | CLI: baseline ref, commit, branch and parent context if applicable |
-| Goal, Acceptance, Boundaries, Context | Coordinator: outcome, checks, permissions, resources, starting points and relevant known facts |
-| Progress | Implementer: work done, next step and blockers before stopping |
-| Delivery | Implementer: commit, actual checks and results, deviations and gaps |
+| Header | CLI: repository, branch, starting ref and commit, parent context when available |
+| Goal, Acceptance, Boundaries, Context | Coordinator: outcome, checks, permissions, starting points and shared facts |
+| Progress, Delivery | Workspace owner: work done, blockers, commit or patch, checks and outcomes, gaps |
 
-Keep shared facts once, in the parent's Context or a linked feature document. Keep code and build products in `worktree/`; keep handoff evidence that should be archived **beside** that directory. A cancellation is not a successful delivery.
+Keep code and builds in `worktree/`. Keep designs, coordination records and evidence to archive beside it. Link shared material rather than copying it. When a workspace receives contributions, its owner records the combined result. Keep cross-repository evidence outside any workspace due for release.
 
-Use `list` for the tree and `status` for full revisions and paths. Indentation shows the upstream workspace. `at base` means HEAD is still at the recorded starting commit, though the upstream may have moved on. `merged` means the upstream contains HEAD; neither label reflects review. On resumption, reconcile notes with the checkout and active writers. Inside a registered checkout, omit the workspace name and repository selector for `status` or `review`.
+Use `status` for full revisions and paths. `at base` means HEAD is still at the recorded starting commit; `merged` means the upstream contains HEAD. Neither proves review or acceptance. Reconcile records with actual files, branches and live writers.
 
-## Collect review evidence
-
-```sh
-ws review --repo api --workspace-name query
-```
-
-Freeze writes. Compare the recorded creation commit to HEAD, then inspect staged, unstaged and untracked changes separately. Use the reported commands to read the actual diffs and inspect new files; untracked contents are not included. A clean `diff --check` does not prove correctness. Verify the code and tests yourself.
-
-## Integrate an authorized, verified revision
-
-Prepare the combined candidate in isolation. Preview the exact target and candidate without moving either:
+## Review and integrate
 
 ```sh
-ws integrate --repo api --workspace-name int --target dev --plan
+ws review --workspace-name order-query
+ws integrate --workspace-name order-query --target worktree/orders --plan
 ```
 
-Review and test that pair. Only when authorized, run the printed command from the indicated directory. It contains both required full IDs (`--expected-target`, `--expected-head`). The plan is neither approval nor a guarantee that hooks or checkout updates will succeed.
+Freeze writes. Use the reported commands to inspect the actual committed diff from the recorded base, then staged, unstaged and untracked files. Untracked contents are not included. A clean `diff --check` does not establish correctness.
 
-This only fast-forwards a local branch. It checks both tips and ancestry, rejects dirty or busy checkouts and updates an existing target checkout with its index. It does not merge divergent work, resolve conflicts, stash or clean up. If either revision changes, review and verify the new result; do not simply substitute new IDs. After an error inspect the target before retrying: a post-merge check can fail after the branch moved.
+The plan previews both tips. Review and test that exact pair. Only when authorized, run the printed command from its indicated root with both full IDs (`--expected-target`, `--expected-head`). Integrate children into their parent, verify the combined result, and repeat upward. A repository target needs its own authorization.
 
-Workspace writes serialize on the Git common directory across cooperating callers, including other worktrees. A bounded lock wait does not protect against independent Git commands. Do not delete a lock or treat it as a substitute for one writer per checkout.
+`integrate` only fast-forwards a local branch and updates its checkout and index if present. It rejects divergent history and dirty or busy checkouts. Resolve divergence separately; if either tip changes, review and test again. Inspect the target after errors: a hook or post-merge check can fail after the branch moved. The CLI serializes cooperating Git writers, not independent Git commands. Do not delete lock files.
 
 ## Archive and release
 
-Release only owned, authorized workspaces, children before parents. Stop writers, services and builds first. Save edits and any needed ignored outputs. Make sure no remaining work depends on the directory. Run from outside the workspace being removed:
+Release only authorized workspaces you own, children first. A checked-out child that still tracks the parent blocks its release. Stop writers, services and builds. Preserve edits and useful ignored outputs. Check that no remaining work depends on the directory. From the root, request one preview:
 
 ```sh
-# Plan removal and branch deletion only if the named target contains its tip.
-ws release --repo api --workspace-name query --merged-into worktree/orders/api/int
+# Remove the checkout and delete the branch only if its parent contains the tip.
+ws release --workspace-name order-query --merged-into worktree/orders
 
-# Alternatively, plan removal but keep the branch, e.g. after cancellation.
-ws release --repo api --workspace-name query
+# Or keep the branch, for example after cancellation.
+ws release --workspace-name order-query
 ```
 
-Check the source, recovery target, archive, records and **ignored paths to discard**. Run the printed command with `--confirm` from the same root only if the plan is intended and authorized. A changed plan requires fresh review. Never delete branches by prefix or bypass a failed check.
+Check the exact workspace, recovery target, archive, records and **ignored paths to discard**. Run the printed `--confirm` command from the same root only if the plan is intended and authorized. Review any changed plan afresh. Never remove the checkout manually: the Git registration proves ownership.
 
-Records are copied and verified before removing the checkout. The archive contains `archive.json` (revisions, recovery information, file hashes and discarded paths) and `records/` (all workspace materials except `worktree/`). Find it at `.workspace/.archives/<stamp>-<name>/` or `archives/<alias>/<stamp>-<name>/`. Links and special files in the records prevent release. If cleanup fails after publication, inspect both the archive and remaining workspace; do not force deletion.
+The CLI verifies the archive before removing the checkout. `.workspace/.archives/<stamp>-<name>/` contains `archive.json` with recovery details and hashes, and `records/` with all materials except `worktree/`. Nested Git checkouts, links and special files in records prevent release. If cleanup fails, inspect the published archive and remaining workspace rather than forcing removal.
 
-**An archive is not a code backup.** Recover a retained commit with `git worktree add -b <new-branch> <new-path> <commit>`. Keep an unmerged branch until another recovery copy is secured and verified. The archive does not save drafts in the checkout. Do not remove the checkout manually: feature-directory release needs the registered worktree to verify ownership.
+**An archive is not a code backup.** Keep an unmerged branch until another recovery copy is verified. Recover a retained commit with `git worktree add -b <new-branch> <new-path> <commit>`.
 
-For maintenance and regression tests see [the CLI guide](scripts/README.md).
+For automation, maintenance and tests see [the CLI guide](scripts/README.md).
